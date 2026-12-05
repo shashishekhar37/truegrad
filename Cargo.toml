@@ -6,6 +6,7 @@ rust-version = "1.83"
 description = "Eager f32 tensors whose forward values and gradients match PyTorch"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/shashishekhar37/truegrad"
 keywords = ["autodiff", "tensor", "machine-learning", "neural-network", "deep-learning"]
 categories = ["science", "algorithms"]
 include = ["src/**/*", "examples/**/*", "tests/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.toml"]
