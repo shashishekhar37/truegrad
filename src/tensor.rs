@@ -4,6 +4,24 @@ use crate::layout::numel;
 use crate::tape::{Backward, History};
 use crate::Error;
 
+/// A million titles at 64 dimensions fits under this cap.
+const MAX_TENSOR_VALUES: usize = 64_000_000;
+
+fn checked_numel(shape: &[usize]) -> Result<usize, Error> {
+    let mut count = 1usize;
+    for dim in shape {
+        count = count
+            .checked_mul(*dim)
+            .ok_or_else(|| Error::new(format!("shape {shape:?} is too large")))?;
+        if count > MAX_TENSOR_VALUES {
+            return Err(Error::new(format!(
+                "shape {shape:?} exceeds {MAX_TENSOR_VALUES} values"
+            )));
+        }
+    }
+    Ok(count)
+}
+
 /// An owned, contiguous f32 tensor. Cloning shares the values.
 ///
 /// Call [`Tensor::requires_grad`] on a leaf, build a graph with the methods
@@ -18,14 +36,19 @@ pub struct Tensor {
 
 impl Tensor {
     /// Row-major tensor. `values.len()` must equal the product of `shape`.
-    /// An empty shape is a scalar and holds one value.
+    /// An empty shape is a scalar and holds one value. Every value must be finite.
     pub fn from_vec(values: Vec<f32>, shape: &[usize]) -> Result<Self, Error> {
-        if values.len() != numel(shape) {
+        let count = checked_numel(shape)?;
+        if values.len() != count {
             return Err(Error::new(format!(
-                "shape {shape:?} holds {} values, got {}",
-                numel(shape),
+                "shape {shape:?} holds {count} values, got {}",
                 values.len()
             )));
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(Error::new(
+                "tensor values must be finite; NaN and infinity are refused",
+            ));
         }
         Ok(Self::from_parts(values, shape.to_vec(), None))
     }
