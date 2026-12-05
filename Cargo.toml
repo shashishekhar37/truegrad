@@ -1,0 +1,14 @@
+[package]
+name = "checkedgrad"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "Eager f32 tensors whose forward values and gradients match PyTorch"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["autodiff", "tensor", "machine-learning", "neural-network", "deep-learning"]
+categories = ["science", "algorithms"]
+include = ["src/**/*", "examples/**/*", "tests/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.toml"]
+
+[dependencies]
+libm = "0.2"
