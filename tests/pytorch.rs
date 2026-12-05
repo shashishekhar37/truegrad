@@ -1,6 +1,6 @@
 #![allow(clippy::excessive_precision)]
 
-use checkedgrad::{AdamW, Tensor};
+use truegrad::{AdamW, Tensor};
 
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "length");

@@ -1,18 +1,18 @@
-# checkedgrad
+# truegrad
 
 Eager f32 tensors in Rust. Mark a leaf with `requires_grad()`, build a small network, call `backward()` on a scalar loss, and step with AdamW. The forward value and the gradient of every shipped operation match PyTorch 2.15.
 
 The point of the crate is a ranker you can train and serve from one function. A recommendation service loads the same weights the training loop just wrote and calls the same `forward`. There is no second copy of GELU, layer norm, or the feature order.
 
 ```rust
-fn main() -> checkedgrad::Result<()> {
-    let user = checkedgrad::Tensor::from_vec(vec![0.6, -0.2, 0.4, 0.1], &[1, 4])?;
-    let titles = checkedgrad::Tensor::from_vec(
+fn main() -> truegrad::Result<()> {
+    let user = truegrad::Tensor::from_vec(vec![0.6, -0.2, 0.4, 0.1], &[1, 4])?;
+    let titles = truegrad::Tensor::from_vec(
         vec![0.2, 0.0, 0.05, 0.0, 0.1, 0.0, 0.0, 0.1, 0.0, -0.1, 0.15, 0.0],
         &[4, 3],
     )?
     .requires_grad();
-    let played = checkedgrad::Tensor::from_vec(vec![1.0], &[1])?;
+    let played = truegrad::Tensor::from_vec(vec![1.0], &[1])?;
     let scores = user.matmul(&titles)?;
     scores.cross_entropy(&played)?.backward()?;
     println!("{:?}", titles.grad()?.to_vec());
@@ -35,7 +35,7 @@ Publishing to [crates.io](https://crates.io/) is one command after you log in wi
 
 ```toml
 [dependencies]
-checkedgrad = "0.1"
+truegrad = "0.1"
 ```
 
 Rust 1.83 or newer.
@@ -65,7 +65,7 @@ Take a home-screen or video-on-demand team at a company the size of Cox or Disne
 
 The expensive production bug is two copies of that function. The notebook uses PyTorch's erf GELU. The service uses a tanh approximation. On one title the notebook says 0.82 and the service says 0.79. The next title goes the other way. The notebook ranks the first title higher. The app shows the second title first. Offline NDCG, computed with the notebook, goes up. The A/B test, computed with the service, stays flat.
 
-`checkedgrad` is the copy both sides call.
+`truegrad` is the copy both sides call.
 
 1. Export a batch of household vectors, title ids, and the title that was played.
 2. `Embedding` and `Linear` (or a single `matmul`) produce scores. `cross_entropy` is the loss. `AdamW::step` writes the new weights into the same tensors.
@@ -93,7 +93,7 @@ The retriever that produced the hundred titles can stay the system the company a
 
 ## Publish to crates.io
 
-The crate name `checkedgrad` was free when this package was prepared. Confirm that before you publish, because crates.io names are permanent.
+The crate name `truegrad` was free when this package was prepared. Confirm that before you publish, because crates.io names are permanent.
 
 1. Create a crates.io account and an API token: <https://crates.io/settings/tokens>.
 2. From this directory:

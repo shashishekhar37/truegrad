@@ -3,14 +3,14 @@
 //! The same `forward` that produces the loss is the function a recs service would call.
 //! Run it with `cargo run --example ranker`.
 
-use checkedgrad::{AdamW, Tensor};
+use truegrad::{AdamW, Tensor};
 
-fn scores(user: &Tensor, titles: &Tensor) -> checkedgrad::Result<Tensor> {
+fn scores(user: &Tensor, titles: &Tensor) -> truegrad::Result<Tensor> {
     // user is [1, dim], titles is [dim, n]. Each column is one title.
     user.matmul(titles)
 }
 
-fn main() -> checkedgrad::Result<()> {
+fn main() -> truegrad::Result<()> {
     let user = Tensor::from_vec(vec![0.6, -0.2, 0.4, 0.1], &[1, 4])?;
     let titles = Tensor::from_vec(
         vec![

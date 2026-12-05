@@ -1,4 +1,4 @@
-use checkedgrad::Tensor;
+use truegrad::Tensor;
 
 fn close(actual: &[f32], expected: &[f32], tol: f32) {
     assert_eq!(actual.len(), expected.len());
@@ -178,7 +178,7 @@ fn shared_weight_matmul_trains_a_positive_above_the_rest() {
     .unwrap()
     .requires_grad();
     let target = Tensor::from_vec(vec![1.0], &[1]).unwrap();
-    let mut opt = checkedgrad::AdamW::new([titles.clone()], 0.2).weight_decay(0.0);
+    let mut opt = truegrad::AdamW::new([titles.clone()], 0.2).weight_decay(0.0);
     let mut final_scores = Vec::new();
     for _ in 0..40 {
         let scores = user.matmul(&titles).unwrap();
