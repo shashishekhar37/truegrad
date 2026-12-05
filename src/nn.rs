@@ -31,6 +31,27 @@ impl Linear {
     pub fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone(), self.bias.clone()]
     }
+
+    /// Builds a layer from stored weights. `weight` is `[out, in]` and `bias` is `[out]`.
+    pub fn from_weights(weight: Tensor, bias: Tensor) -> Result<Self, Error> {
+        if weight.shape().len() != 2 {
+            return Err(Error::new(format!(
+                "linear weight must have shape [out, in], found {:?}",
+                weight.shape()
+            )));
+        }
+        let out = weight.shape()[0];
+        if bias.shape() != [out] {
+            return Err(Error::new(format!(
+                "linear bias must have shape [{out}], found {:?}",
+                bias.shape()
+            )));
+        }
+        if out == 0 || weight.shape()[1] == 0 {
+            return Err(Error::new("linear features must be greater than zero"));
+        }
+        Ok(Self { weight, bias })
+    }
 }
 
 /// Row lookup. `weight` is `[table, dim]`.
@@ -58,6 +79,17 @@ impl Embedding {
 
     pub fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone()]
+    }
+
+    /// Builds a table from a stored `[table, dim]` weight.
+    pub fn from_weights(weight: Tensor) -> Result<Self, Error> {
+        if weight.shape().len() != 2 || weight.shape()[0] == 0 || weight.shape()[1] == 0 {
+            return Err(Error::new(format!(
+                "embedding weight must have shape [table, dim], found {:?}",
+                weight.shape()
+            )));
+        }
+        Ok(Self { weight })
     }
 }
 
@@ -99,31 +131,89 @@ impl AdamW {
     }
 
     /// One PyTorch AdamW update, then clears each parameter gradient.
+    ///
+    /// A non-finite weight, gradient, or update is refused before any weight
+    /// is written, so a bad batch cannot leave a half-applied step.
     pub fn step(&mut self) -> Result<(), Error> {
-        self.step += 1;
-        let bias1 = 1.0 - self.beta1.powi(self.step);
-        let bias2 = 1.0 - self.beta2.powi(self.step);
+        let next_step = self.step + 1;
+        let bias1 = 1.0 - self.beta1.powi(next_step);
+        let bias2 = 1.0 - self.beta2.powi(next_step);
         let step_size = self.lr / bias1;
         let bias2_sqrt = bias2.sqrt();
+        let mut planned = Vec::with_capacity(self.params.len());
         for (index, param) in self.params.iter().enumerate() {
-            let grad = param.grad()?.to_vec();
-            let (moment, second) = &mut self.moments[index];
-            let mut values = param.to_vec();
+            let grad = raw_grad(param)?;
+            let values = param.to_vec();
+            if grad.len() != values.len() {
+                return Err(Error::new(
+                    "AdamW refused a gradient whose length does not match the weight",
+                ));
+            }
+            if grad.iter().any(|value| !value.is_finite())
+                || values.iter().any(|value| !value.is_finite())
+            {
+                return Err(Error::new(
+                    "AdamW refused a non-finite weight or gradient and left the weights unchanged",
+                ));
+            }
+            let (moment, second) = &self.moments[index];
+            let mut next_moment = moment.clone();
+            let mut next_second = second.clone();
+            let mut next = values;
             if self.weight_decay != 0.0 {
                 let keep = 1.0 - self.lr * self.weight_decay;
-                for value in &mut values {
+                for value in &mut next {
                     *value *= keep;
                 }
             }
-            for i in 0..values.len() {
-                moment[i] = moment[i] * self.beta1 + grad[i] * (1.0 - self.beta1);
-                second[i] = second[i] * self.beta2 + grad[i] * grad[i] * (1.0 - self.beta2);
-                let denom = second[i].sqrt() / bias2_sqrt + self.eps;
-                values[i] -= step_size * moment[i] / denom;
+            for i in 0..next.len() {
+                next_moment[i] = next_moment[i] * self.beta1 + grad[i] * (1.0 - self.beta1);
+                next_second[i] =
+                    next_second[i] * self.beta2 + grad[i] * grad[i] * (1.0 - self.beta2);
+                let denom = next_second[i].sqrt() / bias2_sqrt + self.eps;
+                next[i] -= step_size * next_moment[i] / denom;
             }
-            param.replace_values(values);
-            param.zero_grad();
+            if next.iter().any(|value| !value.is_finite()) {
+                return Err(Error::new(
+                    "AdamW refused a non-finite update and left the weights unchanged",
+                ));
+            }
+            planned.push((next, next_moment, next_second));
         }
+        for (index, (values, moment, second)) in planned.into_iter().enumerate() {
+            self.params[index].replace_values(values);
+            self.moments[index] = (moment, second);
+            self.params[index].zero_grad();
+        }
+        self.step = next_step;
         Ok(())
+    }
+}
+
+fn raw_grad(param: &Tensor) -> Result<Vec<f32>, Error> {
+    let history = param
+        .history()
+        .ok_or_else(|| Error::new("AdamW expected a parameter created with requires_grad()"))?;
+    history.grad().ok_or_else(|| {
+        Error::new("gradient is empty; call backward() on a loss that uses this parameter")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdamW;
+    use crate::Tensor;
+
+    #[test]
+    fn non_finite_gradient_does_not_change_weights() {
+        let weight = Tensor::from_vec(vec![0.25, -0.5], &[2])
+            .unwrap()
+            .requires_grad();
+        weight.history().unwrap().acc(&[f32::NAN, 0.1]);
+        let before = weight.to_vec();
+        let mut opt = AdamW::new([weight.clone()], 0.1);
+        let err = opt.step().unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err}");
+        assert_eq!(weight.to_vec(), before);
     }
 }
