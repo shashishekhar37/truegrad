@@ -17,6 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      # Every runner here has SHA-256 instructions; fail if one falls back to
+      # the portable hash, so the hardware path is what the vectors check.
+      TRUEGRAD_REQUIRE_SHA_HW: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,6 +34,8 @@ jobs:
   msrv:
     name: minimum Rust (1.83)
     runs-on: ubuntu-latest
+    env:
+      TRUEGRAD_REQUIRE_SHA_HW: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.83

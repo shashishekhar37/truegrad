@@ -5,6 +5,15 @@ All notable changes to this crate. The format follows
 follows [Semantic Versioning](https://semver.org/) as Cargo applies it to
 `0.x` releases: a change to the minor number may break the API.
 
+## [Unreleased]
+
+### Performance
+
+- SHA-256 uses the x86 SHA extensions (SHA-NI) when the CPU has them, as it
+  already used the Arm SHA-2 instructions, so checkpoint load and
+  `model_hash` no longer fall back to portable code on most x86-64 servers.
+  CI fails if a runner that has the instructions does not use them.
+
 ## [0.5.0] - 2026-12-06
 
 ### Scores and checkpoints
