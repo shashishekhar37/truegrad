@@ -1,9 +1,9 @@
 [package]
 name = "truegrad"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.83"
-description = "Eager f32 tensors and a slate ranker checked against PyTorch"
+description = "Rust ranker with the same scores in training and in serving"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/shashishekhar37/truegrad"

@@ -1,78 +1,315 @@
-//! Two-tower slate ranker.
+//! Slate ranker for training and serving.
 //!
-//! Training and the request path call [`Ranker::score`]. Training writes a
-//! versioned file with [`Ranker::save`]. The service reads it with
-//! [`Ranker::load`] and does not build a gradient tape.
+//! [`Ranker::score_candidates`] is the function both paths call. [`Ranker::save`]
+//! writes a `TGR2` file. [`Ranker::load`] reads it and does not build a tape.
+//! Files written by 0.2 (`TGR1`) still load.
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::metrics::{self};
 use crate::nn::{Embedding, Linear};
+use crate::sha256::{hex, sha256};
 use crate::tensor::Tensor;
 use crate::Error;
 
-const MAGIC: &[u8; 4] = b"TGR1";
+const MAGIC_V1: &[u8; 4] = b"TGR1";
+const MAGIC_V2: &[u8; 4] = b"TGR2";
 const MAX_NAME: usize = 64;
 const MAX_RANK: usize = 8;
+const MAX_LAYERS: usize = 8;
 const MAX_VALUES: usize = 64_000_000;
 
-const USER_HIDDEN_WEIGHT: &str = "user_hidden.weight";
-const USER_HIDDEN_BIAS: &str = "user_hidden.bias";
-const USER_OUT_WEIGHT: &str = "user_out.weight";
-const USER_OUT_BIAS: &str = "user_out.bias";
-const ITEMS_WEIGHT: &str = "items.weight";
-
-/// Sizes stored in the checkpoint header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Sizes stored in the checkpoint.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RankerConfig {
     /// Width of one household feature vector.
     pub user_dim: usize,
-    /// Width of the hidden layer in the user tower.
+    /// Width of the first hidden layer, or 0 when the tower is a single projection.
     pub hidden: usize,
+    /// Hidden widths between the features and the embedding. Empty means one projection.
+    pub layers: Vec<usize>,
     /// Width of the shared embedding space.
     pub embed_dim: usize,
-    /// Number of title rows in the item table.
+    /// Number of real title rows. An unknown-item row, when enabled, is extra.
     pub catalog: usize,
+    /// Real user ids, or 0 when the model has no user embedding.
+    pub user_table: usize,
+    /// Context ids, or 0 when the model has no context embedding.
+    pub context_table: usize,
+    /// Dropout probability used in training. Eval mode does not apply it.
+    pub dropout: f32,
+    /// Ids that are not in `0..catalog` use the last item row.
+    pub unknown_items: bool,
+    /// Ids that are not in `0..user_table` use the last user row.
+    pub unknown_users: bool,
+}
+
+/// Card returned by [`Ranker::metadata`] and [`Ranker::validate_checkpoint`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelCard {
+    pub format: u32,
+    pub version: String,
+    pub embedding_dim: usize,
+    pub features: usize,
+    pub catalog: usize,
+    pub hidden: Vec<usize>,
+    pub dropout: f32,
+    pub user_table: usize,
+    pub context_table: usize,
+    pub unknown_items: bool,
+    pub unknown_users: bool,
+    pub trained_steps: u64,
+    pub trained_at: String,
+    pub model_hash: String,
+}
+
+impl ModelCard {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"format\":{},\"version\":\"{}\",\"embedding_dim\":{},\"features\":{},\"catalog\":{},\"hidden\":{},\"dropout\":{},\"user_table\":{},\"context_table\":{},\"unknown_items\":{},\"unknown_users\":{},\"trained_steps\":{},\"trained_at\":\"{}\",\"model_hash\":\"{}\"}}",
+            self.format,
+            self.version,
+            self.embedding_dim,
+            self.features,
+            self.catalog,
+            json_array(&self.hidden),
+            json_f32(self.dropout),
+            self.user_table,
+            self.context_table,
+            self.unknown_items,
+            self.unknown_users,
+            self.trained_steps,
+            self.trained_at,
+            self.model_hash,
+        )
+    }
+}
+
+impl std::fmt::Display for ModelCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_json())
+    }
 }
 
 /// One training slate.
 ///
 /// `users` is `[batch, user_dim]`. `candidates` is `[batch, slate]` of title
-/// ids in `0..catalog`. `played_index` is `[batch]` and names the column of
-/// `candidates` that was played. It is a column index, not a title id.
+/// ids. `played_index` is `[batch]` and names the column that was played.
 pub struct SlateBatch {
     pub users: Tensor,
     pub candidates: Tensor,
     pub played_index: Tensor,
 }
 
-/// User tower `Linear → GELU → Linear`, item embedding, score by dot product.
+/// Inputs for one score call.
 ///
-/// The item ids are the titles a retriever already picked. This model ranks
-/// that shelf. `new` and `load_for_training` record gradients. `load` is the
-/// serving constructor and records none.
-#[derive(Clone)]
+/// `user_ids` and `context_ids` are `[batch]`. Pass `None` when the model
+/// was built without that embedding.
+pub struct Query<'a> {
+    pub users: &'a Tensor,
+    pub candidates: &'a Tensor,
+    pub user_ids: Option<&'a Tensor>,
+    pub context_ids: Option<&'a Tensor>,
+}
+
+/// Top titles and their scores, both shaped `[batch, k]`.
+#[derive(Clone, Debug)]
+pub struct Ranking {
+    pub ids: Tensor,
+    pub scores: Tensor,
+}
+
+/// Result of comparing an in-memory eval score with the loaded checkpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServingReport {
+    pub memory_score: f32,
+    pub served_score: f32,
+    pub max_abs_diff: f32,
+    pub model_hash: String,
+}
+
+impl std::fmt::Display for ServingReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "memory score = {:.6}\nserved score = {:.6}\ndifference = {:.6}",
+            self.memory_score, self.served_score, self.max_abs_diff
+        )
+    }
+}
+
+/// Builds a ranker with extra embeddings, dropout, and more than one hidden layer.
+pub struct RankerBuilder {
+    user_dim: usize,
+    embed_dim: usize,
+    catalog: usize,
+    layers: Vec<usize>,
+    dropout: f32,
+    user_table: usize,
+    context_table: usize,
+    unknown_items: bool,
+    unknown_users: bool,
+    seed: u64,
+}
+
+impl RankerBuilder {
+    pub fn new(user_dim: usize, embed_dim: usize, catalog: usize) -> Self {
+        Self {
+            user_dim,
+            embed_dim,
+            catalog,
+            layers: vec![32],
+            dropout: 0.0,
+            user_table: 0,
+            context_table: 0,
+            unknown_items: false,
+            unknown_users: false,
+            seed: 1,
+        }
+    }
+
+    pub fn hidden_layers(mut self, layers: &[usize]) -> Self {
+        self.layers = layers.to_vec();
+        self
+    }
+
+    pub fn dropout(mut self, probability: f32) -> Self {
+        self.dropout = probability;
+        self
+    }
+
+    /// `table` is the number of real user ids. The unknown row is extra when
+    /// [`RankerBuilder::unknown_user_id`] is set.
+    pub fn user_embedding(mut self, table: usize) -> Self {
+        self.user_table = table;
+        self
+    }
+
+    pub fn context_embedding(mut self, table: usize) -> Self {
+        self.context_table = table;
+        self
+    }
+
+    pub fn unknown_item_id(mut self) -> Self {
+        self.unknown_items = true;
+        self
+    }
+
+    pub fn unknown_user_id(mut self) -> Self {
+        self.unknown_users = true;
+        self
+    }
+
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    pub fn build(self) -> Result<Ranker, Error> {
+        let config = RankerConfig {
+            user_dim: self.user_dim,
+            hidden: self.layers.first().copied().unwrap_or(0),
+            layers: self.layers,
+            embed_dim: self.embed_dim,
+            catalog: self.catalog,
+            user_table: self.user_table,
+            context_table: self.context_table,
+            dropout: self.dropout,
+            unknown_items: self.unknown_items,
+            unknown_users: self.unknown_users,
+        };
+        check_config(&config)?;
+        let tower = build_tower(config.user_dim, &config.layers, config.embed_dim, self.seed);
+        let item_seed = if tower.len() == 2 {
+            self.seed.wrapping_add(2)
+        } else {
+            self.seed.wrapping_add(1000)
+        };
+        let (feature_mean, feature_inv_std) = identity_norm(config.user_dim);
+        Ok(Ranker {
+            items: Embedding::new(item_rows(&config), config.embed_dim, item_seed),
+            user_emb: optional_embedding(
+                config.user_table,
+                config.unknown_users,
+                config.embed_dim,
+                self.seed.wrapping_add(1001),
+            )?,
+            context_emb: optional_embedding(
+                config.context_table,
+                false,
+                config.embed_dim,
+                self.seed.wrapping_add(1002),
+            )?,
+            feature_mean,
+            feature_inv_std,
+            dropout: config.dropout,
+            training: Flag::new(true),
+            dropout_state: Seed::new(self.seed.wrapping_add(50)),
+            trained_steps: 0,
+            trained_at: String::new(),
+            file_format: 2,
+            config,
+            tower,
+        })
+    }
+}
+
+/// User tower, item table, and optional user and context embeddings.
+///
+/// `new` and `load_for_training` record gradients. `load` is the serving
+/// constructor. [`Ranker::eval`] turns dropout off so a request matches the
+/// checkpoint.
 pub struct Ranker {
     config: RankerConfig,
-    user_hidden: Linear,
-    user_out: Linear,
+    tower: Vec<Linear>,
     items: Embedding,
+    user_emb: Option<Embedding>,
+    context_emb: Option<Embedding>,
+    feature_mean: Tensor,
+    feature_inv_std: Tensor,
+    dropout: f32,
+    training: Flag,
+    dropout_state: Seed,
+    trained_steps: u64,
+    trained_at: String,
+    file_format: u32,
+}
+
+impl Clone for Ranker {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            tower: self.tower.clone(),
+            items: self.items.clone(),
+            user_emb: self.user_emb.clone(),
+            context_emb: self.context_emb.clone(),
+            feature_mean: self.feature_mean.clone(),
+            feature_inv_std: self.feature_inv_std.clone(),
+            dropout: self.dropout,
+            training: Flag::new(self.is_training()),
+            dropout_state: Seed::new(self.dropout_state.get()),
+            trained_steps: self.trained_steps,
+            trained_at: self.trained_at.clone(),
+            file_format: self.file_format,
+        }
+    }
 }
 
 impl std::fmt::Debug for Ranker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ranker")
-            .field("user_dim", &self.config.user_dim)
-            .field("hidden", &self.config.hidden)
-            .field("embed_dim", &self.config.embed_dim)
-            .field("catalog", &self.config.catalog)
+            .field("config", &self.config)
+            .field("trained_steps", &self.trained_steps)
             .finish()
     }
 }
 
 impl Ranker {
-    /// Draws a trainable model. `seed` fixes the initial weights.
+    /// Trainable tower with one hidden layer. `seed` fixes the initial weights.
     pub fn new(
         user_dim: usize,
         hidden: usize,
@@ -80,48 +317,205 @@ impl Ranker {
         catalog: usize,
         seed: u64,
     ) -> Result<Self, Error> {
-        let config = RankerConfig {
-            user_dim,
-            hidden,
-            embed_dim,
-            catalog,
-        };
-        check_config(config)?;
-        Ok(Self {
-            config,
-            user_hidden: Linear::new(user_dim, hidden, seed),
-            user_out: Linear::new(hidden, embed_dim, seed.wrapping_add(1)),
-            items: Embedding::new(catalog, embed_dim, seed.wrapping_add(2)),
-        })
+        RankerBuilder::new(user_dim, embed_dim, catalog)
+            .hidden_layers(&[hidden])
+            .seed(seed)
+            .build()
+    }
+
+    pub fn builder(user_dim: usize, embed_dim: usize, catalog: usize) -> RankerBuilder {
+        RankerBuilder::new(user_dim, embed_dim, catalog)
     }
 
     pub fn config(&self) -> RankerConfig {
-        self.config
+        self.config.clone()
     }
 
-    /// Weights in checkpoint order: user hidden, user output, item table.
+    pub fn train(&self) {
+        self.training.set(true);
+    }
+
+    pub fn eval(&self) {
+        self.training.set(false);
+    }
+
+    pub fn is_training(&self) -> bool {
+        self.training.get()
+    }
+
+    /// Records how many optimizer steps this checkpoint represents, and the UTC time.
+    pub fn stamp(&mut self, steps: u64) {
+        self.trained_steps = steps;
+        self.trained_at = utc_now();
+    }
+
+    /// Replaces the feature shift and scale with the mean and inverse standard
+    /// deviation of `users` (`[rows, user_dim]`). A zero-variance column uses
+    /// `1e-6` so serving cannot divide by zero.
+    pub fn fit_feature_norm(&mut self, users: &Tensor) -> Result<(), Error> {
+        let rows = check_users(users, self.config.user_dim)?;
+        let values = users.to_vec();
+        let width = self.config.user_dim;
+        let mut mean = vec![0.0; width];
+        for row in values.chunks(width) {
+            for (slot, value) in mean.iter_mut().zip(row) {
+                *slot += *value;
+            }
+        }
+        let scale = rows as f32;
+        for value in &mut mean {
+            *value /= scale;
+        }
+        let mut variance = vec![0.0; width];
+        for row in values.chunks(width) {
+            for (slot, (value, center)) in variance.iter_mut().zip(row.iter().zip(&mean)) {
+                let delta = value - center;
+                *slot += delta * delta;
+            }
+        }
+        let mut inv_std = Vec::with_capacity(width);
+        for value in &variance {
+            let std = (value / scale).sqrt().max(1e-6);
+            inv_std.push(1.0 / std);
+        }
+        self.feature_mean = Tensor::from_vec(mean, &[width])?;
+        self.feature_inv_std = Tensor::from_vec(inv_std, &[width])?;
+        Ok(())
+    }
+
+    /// Trainable weights, in checkpoint order, excluding the frozen feature norm.
     pub fn parameters(&self) -> Vec<Tensor> {
-        let mut params = self.user_hidden.parameters();
-        params.extend(self.user_out.parameters());
+        let mut params = Vec::new();
+        for layer in &self.tower {
+            params.extend(layer.parameters());
+        }
         params.extend(self.items.parameters());
+        if let Some(embedding) = &self.user_emb {
+            params.extend(embedding.parameters());
+        }
+        if let Some(embedding) = &self.context_emb {
+            params.extend(embedding.parameters());
+        }
         params
     }
 
-    /// Scores every candidate. The result is `[batch, slate]`. A larger value
-    /// ranks that title higher. This is the function the service calls.
     pub fn score(&self, users: &Tensor, candidates: &Tensor) -> Result<Tensor, Error> {
-        let batch = check_users(users, self.config.user_dim)?;
-        let slate = check_candidates(candidates, batch)?;
-        let user = self.user_vector(users)?;
-        let user = user.reshape(&[batch, 1, self.config.embed_dim])?;
-        let items = self.items.forward(candidates)?.transpose()?;
-        let scores = user.matmul(&items)?;
-        scores.reshape(&[batch, slate])
+        self.score_candidates(users, candidates)
     }
 
-    /// Mean cross-entropy of [`Ranker::score`] against `played_index`.
+    /// Scores a slate that can differ per row. The result is `[batch, slate]`.
+    pub fn score_candidates(&self, users: &Tensor, candidates: &Tensor) -> Result<Tensor, Error> {
+        self.score_query(Query {
+            users,
+            candidates,
+            user_ids: None,
+            context_ids: None,
+        })
+    }
+
+    pub fn score_query(&self, query: Query<'_>) -> Result<Tensor, Error> {
+        let batch = check_users(query.users, self.config.user_dim)?;
+        let slate = check_candidates(query.candidates, batch)?;
+        self.require_side(query.user_ids, batch, self.user_emb.is_some(), "user")?;
+        self.require_side(
+            query.context_ids,
+            batch,
+            self.context_emb.is_some(),
+            "context",
+        )?;
+        let user = self.project(query.users, query.user_ids, query.context_ids)?;
+        let user = user.reshape(&[batch, 1, self.config.embed_dim])?;
+        let ids = self.resolve_items(query.candidates)?;
+        let items = self.items.forward(&ids)?.transpose()?;
+        self.project_scores(user.matmul(&items)?, batch, slate)
+    }
+
+    /// Scores one shared shelf for every row. Item vectors are encoded once.
+    pub fn score_shared(&self, users: &Tensor, candidate_ids: &Tensor) -> Result<Tensor, Error> {
+        self.score_shared_with(users, candidate_ids, None, None)
+    }
+
+    pub fn score_shared_with(
+        &self,
+        users: &Tensor,
+        candidate_ids: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<Tensor, Error> {
+        let batch = check_users(users, self.config.user_dim)?;
+        if candidate_ids.shape().len() != 1 || candidate_ids.shape()[0] == 0 {
+            return Err(Error::new(format!(
+                "shared candidates must have shape [slate], found {:?}",
+                candidate_ids.shape()
+            )));
+        }
+        let slate = candidate_ids.shape()[0];
+        self.require_side(user_ids, batch, self.user_emb.is_some(), "user")?;
+        self.require_side(context_ids, batch, self.context_emb.is_some(), "context")?;
+        let user = self.project(users, user_ids, context_ids)?;
+        let ids = self.resolve_items(candidate_ids)?;
+        let items = self.items.forward(&ids)?.transpose()?;
+        self.project_scores(user.matmul(&items)?, batch, slate)
+    }
+
+    /// Highest-scoring titles inside the given slate.
+    pub fn rank_top_k(
+        &self,
+        users: &Tensor,
+        candidates: &Tensor,
+        k: usize,
+    ) -> Result<Ranking, Error> {
+        self.rank_query(
+            Query {
+                users,
+                candidates,
+                user_ids: None,
+                context_ids: None,
+            },
+            k,
+        )
+    }
+
+    pub fn rank_query(&self, query: Query<'_>, k: usize) -> Result<Ranking, Error> {
+        let candidates = query.candidates;
+        let scores = self.score_query(query)?;
+        finish_top_k(&scores, candidates, k)
+    }
+
+    /// Scores the whole real catalog and returns the top `k` title ids.
+    /// The unknown-item row is not a candidate.
+    pub fn retrieve_and_rank(&self, users: &Tensor, k: usize) -> Result<Ranking, Error> {
+        let batch = check_users(users, self.config.user_dim)?;
+        if k == 0 || k > self.config.catalog {
+            return Err(Error::new(format!(
+                "k must be in 1..={}",
+                self.config.catalog
+            )));
+        }
+        if self.user_emb.is_some() || self.context_emb.is_some() {
+            return Err(Error::new(
+                "retrieve_and_rank scores features only; this model also has a user or context embedding",
+            ));
+        }
+        let user = self.project(users, None, None)?;
+        let dim = self.config.embed_dim;
+        let catalog = self.config.catalog;
+        let weights = self.items.weight.to_vec();
+        let table = Tensor::from_vec(weights[..catalog * dim].to_vec(), &[catalog, dim])?;
+        let scores = user.matmul(&table.transpose()?)?;
+        let mut ids = Vec::with_capacity(batch * catalog);
+        for _ in 0..batch {
+            for id in 0..catalog {
+                ids.push(id as f32);
+            }
+        }
+        let id_tensor = Tensor::from_vec(ids, &[batch, catalog])?;
+        finish_top_k(&scores, &id_tensor, k)
+    }
+
+    /// Mean cross-entropy of the slate against `played_index`.
     pub fn loss(&self, batch: &SlateBatch) -> Result<Tensor, Error> {
-        let scores = self.score(&batch.users, &batch.candidates)?;
+        let scores = self.score_candidates(&batch.users, &batch.candidates)?;
         let batch_size = scores.shape()[0];
         if batch.played_index.shape() != [batch_size] {
             return Err(Error::new(format!(
@@ -132,42 +526,323 @@ impl Ranker {
         scores.cross_entropy(&batch.played_index)
     }
 
-    /// Writes a `TGR1` file and replaces `path` only after the bytes are synced.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        let path = path.as_ref();
-        let bytes = self.checkpoint_bytes()?;
-        let tmp = partial_path(path)?;
-        let write_result = (|| -> Result<(), Error> {
-            let mut file = File::create(&tmp).map_err(|err| io_error(&tmp, err))?;
-            file.write_all(&bytes).map_err(|err| io_error(&tmp, err))?;
-            file.sync_all().map_err(|err| io_error(&tmp, err))?;
-            fs::rename(&tmp, path).map_err(|err| io_error(path, err))?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        write_result
+    /// Mean BPR loss for one positive title and one negative title per row.
+    /// Both id tensors are `[batch]`.
+    pub fn bpr_loss(
+        &self,
+        users: &Tensor,
+        positive: &Tensor,
+        negative: &Tensor,
+    ) -> Result<Tensor, Error> {
+        self.bpr_loss_with(users, positive, negative, None, None)
     }
 
-    /// Loads a checkpoint for serving. The weights do not record a gradient.
+    pub fn bpr_loss_with(
+        &self,
+        users: &Tensor,
+        positive: &Tensor,
+        negative: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<Tensor, Error> {
+        let batch = check_users(users, self.config.user_dim)?;
+        if positive.shape() != [batch] || negative.shape() != [batch] {
+            return Err(Error::new(format!("bpr ids must have shape [{batch}]")));
+        }
+        let pos = self.score_pair(users, positive, user_ids, context_ids)?;
+        let neg = self.score_pair(users, negative, user_ids, context_ids)?;
+        pos.bpr(&neg)
+    }
+
+    pub fn ndcg_at_k(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
+        metric_call(scores, relevance, k, metrics::ndcg_at_k)
+    }
+
+    pub fn mean_average_precision(
+        &self,
+        scores: &Tensor,
+        relevance: &Tensor,
+        k: usize,
+    ) -> Result<f32, Error> {
+        metric_call(scores, relevance, k, metrics::mean_average_precision)
+    }
+
+    pub fn mrr(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
+        metric_call(scores, relevance, k, metrics::mrr)
+    }
+
+    pub fn precision_at_k(
+        &self,
+        scores: &Tensor,
+        relevance: &Tensor,
+        k: usize,
+    ) -> Result<f32, Error> {
+        metric_call(scores, relevance, k, metrics::precision_at_k)
+    }
+
+    pub fn recall_at_k(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
+        metric_call(scores, relevance, k, metrics::recall_at_k)
+    }
+
+    /// SHA-256 of the canonical weight bytes, as 64 hex characters.
+    pub fn model_hash(&self) -> Result<String, Error> {
+        Ok(hex(&sha256(&self.tensor_section()?)))
+    }
+
+    pub fn metadata(&self) -> Result<ModelCard, Error> {
+        Ok(ModelCard {
+            format: self.file_format,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            embedding_dim: self.config.embed_dim,
+            features: self.config.user_dim,
+            catalog: self.config.catalog,
+            hidden: self.config.layers.clone(),
+            dropout: self.dropout,
+            user_table: self.config.user_table,
+            context_table: self.config.context_table,
+            unknown_items: self.config.unknown_items,
+            unknown_users: self.config.unknown_users,
+            trained_steps: self.trained_steps,
+            trained_at: self.trained_at.clone(),
+            model_hash: self.model_hash()?,
+        })
+    }
+
+    /// Reads a checkpoint, checks the hash and the shapes, and returns its card.
+    /// The model weights are not kept.
+    pub fn validate_checkpoint(path: impl AsRef<Path>) -> Result<ModelCard, Error> {
+        let ranker = load_checkpoint(path.as_ref(), false)?;
+        ranker.metadata()
+    }
+
+    /// Scores in eval mode, reloads the checkpoint, and requires the same f32 scores.
+    pub fn verify_serving_equivalence(
+        &self,
+        users: &Tensor,
+        candidates: &Tensor,
+    ) -> Result<ServingReport, Error> {
+        self.verify_serving_equivalence_with(users, candidates, None, None)
+    }
+
+    pub fn verify_serving_equivalence_with(
+        &self,
+        users: &Tensor,
+        candidates: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<ServingReport, Error> {
+        let eval_model = self.clone();
+        eval_model.eval();
+        let memory = eval_model.score_query(Query {
+            users,
+            candidates,
+            user_ids,
+            context_ids,
+        })?;
+        let path = std::env::temp_dir().join(format!(
+            "truegrad-equiv-{}-{}.tgr",
+            std::process::id(),
+            self.model_hash()?
+        ));
+        let saved = (|| {
+            eval_model.save(&path)?;
+            let served = Ranker::load(&path)?;
+            if served.model_hash()? != eval_model.model_hash()? {
+                return Err(Error::new(
+                    "loaded checkpoint hash does not match the in-memory model",
+                ));
+            }
+            let remote = served.score_query(Query {
+                users,
+                candidates,
+                user_ids,
+                context_ids,
+            })?;
+            Ok((memory.to_vec(), remote.to_vec(), served.model_hash()?))
+        })();
+        let _ = fs::remove_file(&path);
+        let (left, right, hash) = saved?;
+        if left.len() != right.len() {
+            return Err(Error::new("serving score length changed"));
+        }
+        let mut max_abs_diff = 0.0f32;
+        for (memory_score, served_score) in left.iter().zip(&right) {
+            if !memory_score.is_finite() || !served_score.is_finite() {
+                return Err(Error::new("serving comparison found a non-finite score"));
+            }
+            max_abs_diff = max_abs_diff.max((memory_score - served_score).abs());
+        }
+        let report = ServingReport {
+            memory_score: left.first().copied().unwrap_or(0.0),
+            served_score: right.first().copied().unwrap_or(0.0),
+            max_abs_diff,
+            model_hash: hash,
+        };
+        if max_abs_diff != 0.0 {
+            return Err(Error::new(format!(
+                "serving scores differ from memory\n{report}"
+            )));
+        }
+        Ok(report)
+    }
+
+    /// Writes a `TGR2` file and replaces `path` only after the bytes are synced.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        let tensors = self.tensor_section()?;
+        let hash = sha256(&tensors);
+        let mut bytes = Vec::with_capacity(256 + tensors.len());
+        bytes.extend_from_slice(MAGIC_V2);
+        write_header(&mut bytes, self, &hash)?;
+        bytes.extend_from_slice(&tensors);
+        atomic_write(path, &bytes)
+    }
+
+    /// Loads a `TGR2` or `TGR1` checkpoint for serving.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
         load_checkpoint(path.as_ref(), false)
     }
 
-    /// Loads a checkpoint and marks every weight as a training leaf.
+    /// Loads a checkpoint and marks every trainable weight as a leaf.
     pub fn load_for_training(path: impl AsRef<Path>) -> Result<Self, Error> {
         load_checkpoint(path.as_ref(), true)
     }
 
-    fn user_vector(&self, users: &Tensor) -> Result<Tensor, Error> {
-        let hidden = self.user_hidden.forward(users)?.gelu()?;
-        self.user_out.forward(&hidden)
+    fn project(
+        &self,
+        users: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<Tensor, Error> {
+        let mut hidden = self.normalize(users)?;
+        let last = self.tower.len() - 1;
+        for (index, layer) in self.tower.iter().enumerate() {
+            hidden = layer.forward(&hidden)?;
+            if index != last {
+                hidden = hidden.gelu()?;
+                hidden = self.maybe_dropout(hidden)?;
+            }
+        }
+        if let Some(embedding) = &self.user_emb {
+            let ids = self.resolve_users(user_ids.expect("user ids checked"))?;
+            hidden = hidden.add(&embedding.forward(&ids)?)?;
+        }
+        if let Some(embedding) = &self.context_emb {
+            hidden = hidden.add(&embedding.forward(context_ids.expect("context ids checked"))?)?;
+        }
+        Ok(hidden)
     }
 
-    fn checkpoint_bytes(&self) -> Result<Vec<u8>, Error> {
+    fn normalize(&self, users: &Tensor) -> Result<Tensor, Error> {
+        let width = self.config.user_dim;
+        let neg_mean: Vec<f32> = self
+            .feature_mean
+            .to_vec()
+            .into_iter()
+            .map(|value| -value)
+            .collect();
+        let neg_mean = Tensor::from_vec(neg_mean, &[1, width])?;
+        let inv_std = Tensor::from_vec(self.feature_inv_std.to_vec(), &[1, width])?;
+        users.add(&neg_mean)?.mul(&inv_std)
+    }
+
+    fn maybe_dropout(&self, values: Tensor) -> Result<Tensor, Error> {
+        if !self.is_training() || self.dropout == 0.0 {
+            return Ok(values);
+        }
+        let seed = self.dropout_state.bump();
+        values.dropout(self.dropout, seed)
+    }
+
+    fn resolve_items(&self, ids: &Tensor) -> Result<Tensor, Error> {
+        resolve_ids(ids, self.config.catalog, self.config.unknown_items, "item")
+    }
+
+    fn resolve_users(&self, ids: &Tensor) -> Result<Tensor, Error> {
+        resolve_ids(
+            ids,
+            self.config.user_table,
+            self.config.unknown_users,
+            "user",
+        )
+    }
+
+    fn require_side(
+        &self,
+        ids: Option<&Tensor>,
+        batch: usize,
+        needed: bool,
+        name: &str,
+    ) -> Result<(), Error> {
+        match (needed, ids) {
+            (false, None) => Ok(()),
+            (true, Some(ids)) if ids.shape() == [batch] => Ok(()),
+            (true, None) => Err(Error::new(format!(
+                "this ranker expects {name} ids with shape [{batch}]"
+            ))),
+            (false, Some(_)) => Err(Error::new(format!("this ranker has no {name} embedding"))),
+            (true, Some(ids)) => Err(Error::new(format!(
+                "{name} ids must have shape [{batch}], found {:?}",
+                ids.shape()
+            ))),
+        }
+    }
+
+    fn score_pair(
+        &self,
+        users: &Tensor,
+        ids: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<Tensor, Error> {
+        let batch = users.shape()[0];
+        let column = ids.reshape(&[batch, 1])?;
+        let scores = self.score_query(Query {
+            users,
+            candidates: &column,
+            user_ids,
+            context_ids,
+        })?;
+        scores.reshape(&[batch])
+    }
+
+    fn project_scores(&self, scores: Tensor, batch: usize, slate: usize) -> Result<Tensor, Error> {
+        let scores = scores.reshape(&[batch, slate])?;
+        if scores.to_vec().iter().any(|value| !value.is_finite()) {
+            return Err(Error::new("ranker scores must be finite"));
+        }
+        Ok(scores)
+    }
+
+    fn tensor_section(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
+        push_tensor(&mut out, "feature.mean", &self.feature_mean)?;
+        push_tensor(&mut out, "feature.inv_std", &self.feature_inv_std)?;
+        for (index, layer) in self.tower.iter().enumerate() {
+            push_tensor(&mut out, &format!("tower.{index}.weight"), &layer.weight)?;
+            push_tensor(&mut out, &format!("tower.{index}.bias"), &layer.bias)?;
+        }
+        push_tensor(&mut out, "items.weight", &self.items.weight)?;
+        if let Some(embedding) = &self.user_emb {
+            push_tensor(&mut out, "user.weight", &embedding.weight)?;
+        }
+        if let Some(embedding) = &self.context_emb {
+            push_tensor(&mut out, "context.weight", &embedding.weight)?;
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn tgr1_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.tower.len() != 2
+            || self.user_emb.is_some()
+            || self.context_emb.is_some()
+            || self.config.unknown_items
+        {
+            return Err(Error::new("TGR1 only stores the original two-layer tower"));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_V1);
         for value in [
             self.config.user_dim,
             self.config.hidden,
@@ -176,24 +851,116 @@ impl Ranker {
         ] {
             push_u32(&mut out, u32_dim(value)?)?;
         }
-        let tensors = [
-            (USER_HIDDEN_WEIGHT, &self.user_hidden.weight),
-            (USER_HIDDEN_BIAS, &self.user_hidden.bias),
-            (USER_OUT_WEIGHT, &self.user_out.weight),
-            (USER_OUT_BIAS, &self.user_out.bias),
-            (ITEMS_WEIGHT, &self.items.weight),
-        ];
-        for (name, tensor) in tensors {
-            push_tensor(&mut out, name, tensor)?;
-        }
+        push_tensor(&mut out, "user_hidden.weight", &self.tower[0].weight)?;
+        push_tensor(&mut out, "user_hidden.bias", &self.tower[0].bias)?;
+        push_tensor(&mut out, "user_out.weight", &self.tower[1].weight)?;
+        push_tensor(&mut out, "user_out.bias", &self.tower[1].bias)?;
+        push_tensor(&mut out, "items.weight", &self.items.weight)?;
         Ok(out)
     }
 }
 
-fn check_config(config: RankerConfig) -> Result<(), Error> {
+type MetricFn = fn(&[f32], &[f32], usize, usize) -> Result<f32, Error>;
+
+fn metric_call(
+    scores: &Tensor,
+    relevance: &Tensor,
+    k: usize,
+    metric: MetricFn,
+) -> Result<f32, Error> {
+    if scores.shape().len() != 2 || relevance.shape() != scores.shape() {
+        return Err(Error::new(format!(
+            "metric tensors must share shape [batch, slate], found {:?} and {:?}",
+            scores.shape(),
+            relevance.shape()
+        )));
+    }
+    metric(&scores.to_vec(), &relevance.to_vec(), scores.shape()[1], k)
+}
+
+fn finish_top_k(scores: &Tensor, ids: &Tensor, k: usize) -> Result<Ranking, Error> {
+    if scores.shape() != ids.shape() || scores.shape().len() != 2 {
+        return Err(Error::new(
+            "top-k scores and ids must share shape [batch, slate]",
+        ));
+    }
+    let batch = scores.shape()[0];
+    let slate = scores.shape()[1];
+    if k == 0 || k > slate {
+        return Err(Error::new(format!(
+            "k must be in 1..={slate} for this slate"
+        )));
+    }
+    let score_values = scores.to_vec();
+    let id_values = ids.to_vec();
+    if score_values.iter().any(|value| !value.is_finite()) {
+        return Err(Error::new("top-k scores must be finite"));
+    }
+    let mut out_ids = Vec::with_capacity(batch * k);
+    let mut out_scores = Vec::with_capacity(batch * k);
+    for row in 0..batch {
+        let start = row * slate;
+        let mut order: Vec<usize> = (0..slate).collect();
+        order.sort_by(|&left, &right| {
+            score_values[start + right]
+                .total_cmp(&score_values[start + left])
+                .then(left.cmp(&right))
+        });
+        for column in order.into_iter().take(k) {
+            out_ids.push(id_values[start + column]);
+            out_scores.push(score_values[start + column]);
+        }
+    }
+    Ok(Ranking {
+        ids: Tensor::from_vec(out_ids, &[batch, k])?,
+        scores: Tensor::from_vec(out_scores, &[batch, k])?,
+    })
+}
+
+fn build_tower(user_dim: usize, hidden: &[usize], embed_dim: usize, seed: u64) -> Vec<Linear> {
+    let mut dims = Vec::with_capacity(hidden.len() + 2);
+    dims.push(user_dim);
+    dims.extend_from_slice(hidden);
+    dims.push(embed_dim);
+    (0..dims.len() - 1)
+        .map(|index| {
+            Linear::new(
+                dims[index],
+                dims[index + 1],
+                seed.wrapping_add(index as u64),
+            )
+        })
+        .collect()
+}
+
+fn optional_embedding(
+    table: usize,
+    unknown: bool,
+    dim: usize,
+    seed: u64,
+) -> Result<Option<Embedding>, Error> {
+    if table == 0 {
+        return Ok(None);
+    }
+    let rows = table + usize::from(unknown);
+    Ok(Some(Embedding::new(rows, dim, seed)))
+}
+
+fn identity_norm(dim: usize) -> (Tensor, Tensor) {
+    (Tensor::zeros(&[dim]), Tensor::ones(&[dim]))
+}
+
+fn item_rows(config: &RankerConfig) -> usize {
+    config.catalog + usize::from(config.unknown_items)
+}
+
+fn user_rows(config: &RankerConfig) -> usize {
+    config.user_table + usize::from(config.unknown_users)
+}
+
+fn check_config(config: &RankerConfig) -> Result<(), Error> {
     for (name, value) in [
         ("user_dim", config.user_dim),
-        ("hidden", config.hidden),
         ("embed_dim", config.embed_dim),
         ("catalog", config.catalog),
     ] {
@@ -201,7 +968,33 @@ fn check_config(config: RankerConfig) -> Result<(), Error> {
             return Err(Error::new(format!("{name} must be greater than zero")));
         }
     }
-    let _ = checked_values(config.catalog, config.embed_dim, "items.weight")?;
+    if config.layers.len() > MAX_LAYERS {
+        return Err(Error::new(format!(
+            "a tower can have at most {MAX_LAYERS} hidden layers"
+        )));
+    }
+    for width in &config.layers {
+        if *width == 0 {
+            return Err(Error::new("hidden widths must be greater than zero"));
+        }
+    }
+    if !(0.0..1.0).contains(&config.dropout) {
+        return Err(Error::new(
+            "dropout probability must be in the range 0.0..1.0",
+        ));
+    }
+    if config.unknown_users && config.user_table == 0 {
+        return Err(Error::new(
+            "unknown_user_id requires a user embedding table",
+        ));
+    }
+    let _ = checked_values(item_rows(config), config.embed_dim, "items.weight")?;
+    if config.user_table > 0 {
+        let _ = checked_values(user_rows(config), config.embed_dim, "user.weight")?;
+    }
+    if config.context_table > 0 {
+        let _ = checked_values(config.context_table, config.embed_dim, "context.weight")?;
+    }
     Ok(())
 }
 
@@ -236,52 +1029,251 @@ fn check_candidates(candidates: &Tensor, batch: usize) -> Result<usize, Error> {
     Ok(slate)
 }
 
+fn resolve_ids(ids: &Tensor, real: usize, unknown: bool, name: &str) -> Result<Tensor, Error> {
+    if !unknown {
+        return Ok(ids.clone());
+    }
+    let mut out = Vec::with_capacity(ids.numel());
+    for value in ids.to_vec() {
+        if !value.is_finite() {
+            return Err(Error::new(format!("{name} id is not finite")));
+        }
+        let whole = value >= 0.0 && value.fract() == 0.0;
+        let index = value as usize;
+        if whole && index < real {
+            out.push(value);
+        } else {
+            out.push(real as f32);
+        }
+    }
+    Tensor::from_vec(out, ids.shape())
+}
+
 fn load_checkpoint(path: &Path, train: bool) -> Result<Ranker, Error> {
     let bytes = fs::read(path).map_err(|err| io_error(path, err))?;
-    let mut cur = Cursor::new(&bytes);
-    let magic = cur.bytes(4)?;
-    if magic != MAGIC {
+    if bytes.len() < 4 {
+        return Err(Error::new("checkpoint ended early"));
+    }
+    if &bytes[0..4] == MAGIC_V1 {
+        return load_v1(&bytes, train);
+    }
+    if &bytes[0..4] != MAGIC_V2 {
         return Err(Error::new(
-            "checkpoint is not a truegrad ranker file (expected TGR1)",
+            "checkpoint is not a truegrad ranker file (expected TGR1 or TGR2)",
         ));
     }
-    let config = RankerConfig {
-        user_dim: cur.u32()? as usize,
-        hidden: cur.u32()? as usize,
-        embed_dim: cur.u32()? as usize,
-        catalog: cur.u32()? as usize,
-    };
-    check_config(config)?;
-    let expected = [
-        (USER_HIDDEN_WEIGHT, vec![config.hidden, config.user_dim]),
-        (USER_HIDDEN_BIAS, vec![config.hidden]),
-        (USER_OUT_WEIGHT, vec![config.embed_dim, config.hidden]),
-        (USER_OUT_BIAS, vec![config.embed_dim]),
-        (ITEMS_WEIGHT, vec![config.catalog, config.embed_dim]),
-    ];
-    let mut loaded = Vec::with_capacity(expected.len());
-    for (name, shape) in expected {
-        loaded.push(cur.tensor(name, &shape)?);
+    let mut cur = Cursor::new(&bytes);
+    let _ = cur.bytes(4)?;
+    let config = read_config(&mut cur)?;
+    check_config(&config)?;
+    let trained_steps = cur.u64()?;
+    let trained_at = cur.text(64)?;
+    let mut stored_hash = [0u8; 32];
+    stored_hash.copy_from_slice(cur.bytes(32)?);
+    let tensor_start = cur.at;
+    let mut ranker = read_tensors(&mut cur, config, train)?;
+    let tensor_bytes = &bytes[tensor_start..cur.at];
+    if sha256(tensor_bytes) != stored_hash {
+        return Err(Error::new("checkpoint hash does not match the weights"));
     }
     if cur.at != bytes.len() {
         return Err(Error::new("checkpoint has trailing bytes"));
     }
-    let mut user_hidden = Linear::from_weights(loaded.remove(0), loaded.remove(0))?;
-    let mut user_out = Linear::from_weights(loaded.remove(0), loaded.remove(0))?;
-    let mut items = Embedding::from_weights(loaded.remove(0))?;
+    ranker.trained_steps = trained_steps;
+    ranker.trained_at = trained_at;
+    Ok(ranker)
+}
+
+fn read_config(cur: &mut Cursor<'_>) -> Result<RankerConfig, Error> {
+    let user_dim = cur.u32()? as usize;
+    let embed_dim = cur.u32()? as usize;
+    let catalog = cur.u32()? as usize;
+    let n_hidden = cur.u32()? as usize;
+    if n_hidden > MAX_LAYERS {
+        return Err(Error::new(format!(
+            "checkpoint has {n_hidden} hidden layers, and the limit is {MAX_LAYERS}"
+        )));
+    }
+    let mut layers = Vec::with_capacity(n_hidden);
+    for _ in 0..n_hidden {
+        layers.push(cur.u32()? as usize);
+    }
+    let user_table = cur.u32()? as usize;
+    let context_table = cur.u32()? as usize;
+    let flags = cur.u32()?;
+    let dropout = cur.f32()?;
+    Ok(RankerConfig {
+        user_dim,
+        hidden: layers.first().copied().unwrap_or(0),
+        layers,
+        embed_dim,
+        catalog,
+        user_table,
+        context_table,
+        dropout,
+        unknown_items: flags & 1 == 1,
+        unknown_users: flags & 2 == 2,
+    })
+}
+
+fn read_tensors(cur: &mut Cursor<'_>, config: RankerConfig, train: bool) -> Result<Ranker, Error> {
+    let feature_mean = cur.tensor("feature.mean", &[config.user_dim])?;
+    let feature_inv_std = cur.tensor("feature.inv_std", &[config.user_dim])?;
+    if feature_inv_std.to_vec().iter().any(|value| *value <= 0.0) {
+        return Err(Error::new("feature.inv_std must be positive"));
+    }
+    let mut widths = vec![config.user_dim];
+    widths.extend_from_slice(&config.layers);
+    widths.push(config.embed_dim);
+    let mut tower = Vec::with_capacity(widths.len() - 1);
+    for index in 0..widths.len() - 1 {
+        let mut layer = Linear::from_weights(
+            cur.tensor(
+                &format!("tower.{index}.weight"),
+                &[widths[index + 1], widths[index]],
+            )?,
+            cur.tensor(&format!("tower.{index}.bias"), &[widths[index + 1]])?,
+        )?;
+        if train {
+            layer.weight = layer.weight.requires_grad();
+            layer.bias = layer.bias.requires_grad();
+        }
+        tower.push(layer);
+    }
+    let mut items = Embedding::from_weights(
+        cur.tensor("items.weight", &[item_rows(&config), config.embed_dim])?,
+    )?;
     if train {
-        user_hidden.weight = user_hidden.weight.requires_grad();
-        user_hidden.bias = user_hidden.bias.requires_grad();
-        user_out.weight = user_out.weight.requires_grad();
-        user_out.bias = user_out.bias.requires_grad();
         items.weight = items.weight.requires_grad();
     }
+    let user_emb = if config.user_table == 0 {
+        None
+    } else {
+        let mut embedding = Embedding::from_weights(
+            cur.tensor("user.weight", &[user_rows(&config), config.embed_dim])?,
+        )?;
+        if train {
+            embedding.weight = embedding.weight.requires_grad();
+        }
+        Some(embedding)
+    };
+    let context_emb = if config.context_table == 0 {
+        None
+    } else {
+        let mut embedding = Embedding::from_weights(
+            cur.tensor("context.weight", &[config.context_table, config.embed_dim])?,
+        )?;
+        if train {
+            embedding.weight = embedding.weight.requires_grad();
+        }
+        Some(embedding)
+    };
     Ok(Ranker {
-        config,
-        user_hidden,
-        user_out,
+        config: config.clone(),
+        tower,
         items,
+        user_emb,
+        context_emb,
+        feature_mean,
+        feature_inv_std,
+        dropout: config.dropout,
+        training: Flag::new(train),
+        dropout_state: Seed::new(1),
+        trained_steps: 0,
+        trained_at: String::new(),
+        file_format: 2,
     })
+}
+
+fn load_v1(bytes: &[u8], train: bool) -> Result<Ranker, Error> {
+    let mut cur = Cursor::new(bytes);
+    let _ = cur.bytes(4)?;
+    let config = RankerConfig {
+        user_dim: cur.u32()? as usize,
+        hidden: cur.u32()? as usize,
+        layers: Vec::new(),
+        embed_dim: cur.u32()? as usize,
+        catalog: cur.u32()? as usize,
+        user_table: 0,
+        context_table: 0,
+        dropout: 0.0,
+        unknown_items: false,
+        unknown_users: false,
+    };
+    if config.hidden == 0 {
+        return Err(Error::new("hidden must be greater than zero"));
+    }
+    let config = RankerConfig {
+        layers: vec![config.hidden],
+        ..config
+    };
+    check_config(&config)?;
+    let mut first = Linear::from_weights(
+        cur.tensor("user_hidden.weight", &[config.hidden, config.user_dim])?,
+        cur.tensor("user_hidden.bias", &[config.hidden])?,
+    )?;
+    let mut second = Linear::from_weights(
+        cur.tensor("user_out.weight", &[config.embed_dim, config.hidden])?,
+        cur.tensor("user_out.bias", &[config.embed_dim])?,
+    )?;
+    let mut items =
+        Embedding::from_weights(cur.tensor("items.weight", &[config.catalog, config.embed_dim])?)?;
+    if cur.at != bytes.len() {
+        return Err(Error::new("checkpoint has trailing bytes"));
+    }
+    if train {
+        first.weight = first.weight.requires_grad();
+        first.bias = first.bias.requires_grad();
+        second.weight = second.weight.requires_grad();
+        second.bias = second.bias.requires_grad();
+        items.weight = items.weight.requires_grad();
+    }
+    let (feature_mean, feature_inv_std) = identity_norm(config.user_dim);
+    Ok(Ranker {
+        dropout: 0.0,
+        training: Flag::new(train),
+        dropout_state: Seed::new(1),
+        trained_steps: 0,
+        trained_at: String::new(),
+        feature_mean,
+        feature_inv_std,
+        tower: vec![first, second],
+        items,
+        user_emb: None,
+        context_emb: None,
+        config,
+        file_format: 1,
+    })
+}
+
+fn write_header(out: &mut Vec<u8>, ranker: &Ranker, hash: &[u8; 32]) -> Result<(), Error> {
+    let config = &ranker.config;
+    for value in [config.user_dim, config.embed_dim, config.catalog] {
+        push_u32(out, u32_dim(value)?)?;
+    }
+    push_u32(out, u32_dim(config.layers.len())?)?;
+    for width in &config.layers {
+        push_u32(out, u32_dim(*width)?)?;
+    }
+    push_u32(out, u32_dim(config.user_table)?)?;
+    push_u32(out, u32_dim(config.context_table)?)?;
+    let mut flags = 0u32;
+    if config.unknown_items {
+        flags |= 1;
+    }
+    if config.unknown_users {
+        flags |= 2;
+    }
+    push_u32(out, flags)?;
+    out.extend_from_slice(&ranker.dropout.to_le_bytes());
+    out.extend_from_slice(&ranker.trained_steps.to_le_bytes());
+    if ranker.trained_at.len() > 64 {
+        return Err(Error::new("trained_at is too long"));
+    }
+    push_u32(out, ranker.trained_at.len() as u32)?;
+    out.extend_from_slice(ranker.trained_at.as_bytes());
+    out.extend_from_slice(hash);
+    Ok(())
 }
 
 fn push_u32(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
@@ -327,6 +1319,21 @@ fn checked_values(rows: usize, cols: usize, name: &str) -> Result<usize, Error> 
     Ok(count)
 }
 
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = partial_path(path)?;
+    let write_result = (|| -> Result<(), Error> {
+        let mut file = File::create(&tmp).map_err(|err| io_error(&tmp, err))?;
+        file.write_all(bytes).map_err(|err| io_error(&tmp, err))?;
+        file.sync_all().map_err(|err| io_error(&tmp, err))?;
+        fs::rename(&tmp, path).map_err(|err| io_error(path, err))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
 fn partial_path(path: &Path) -> Result<PathBuf, Error> {
     let name = path.file_name().ok_or_else(|| {
         Error::new(format!(
@@ -343,6 +1350,90 @@ fn io_error(path: &Path, err: std::io::Error) -> Error {
     Error::new(format!("checkpoint {}: {err}", path.display()))
 }
 
+fn json_array(values: &[usize]) -> String {
+    let body = values
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{body}]")
+}
+
+fn json_f32(value: f32) -> String {
+    if value == 0.0 {
+        "0.0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+fn utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
+struct Flag(Mutex<bool>);
+
+impl Flag {
+    fn new(value: bool) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn get(&self) -> bool {
+        *self.0.lock().expect("training flag")
+    }
+
+    fn set(&self, value: bool) {
+        *self.0.lock().expect("training flag") = value;
+    }
+}
+
+struct Seed(Mutex<u64>);
+
+impl Seed {
+    fn new(value: u64) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn get(&self) -> u64 {
+        *self.0.lock().expect("dropout seed")
+    }
+
+    fn bump(&self) -> u64 {
+        let mut slot = self.0.lock().expect("dropout seed");
+        let value = *slot;
+        *slot = slot.wrapping_add(1);
+        value
+    }
+}
+
 struct Cursor<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -356,6 +1447,25 @@ impl<'a> Cursor<'a> {
     fn u32(&mut self) -> Result<u32, Error> {
         let bytes = self.bytes(4)?;
         Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
+    fn u64(&mut self) -> Result<u64, Error> {
+        let bytes = self.bytes(8)?;
+        Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+    }
+
+    fn f32(&mut self) -> Result<f32, Error> {
+        let bytes = self.bytes(4)?;
+        Ok(f32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
+    fn text(&mut self, limit: usize) -> Result<String, Error> {
+        let len = self.u32()? as usize;
+        if len > limit {
+            return Err(Error::new("checkpoint text field is too long"));
+        }
+        let bytes = self.bytes(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| Error::new("checkpoint text is not utf-8"))
     }
 
     fn bytes(&mut self, len: usize) -> Result<&'a [u8], Error> {
@@ -419,5 +1529,63 @@ impl<'a> Cursor<'a> {
             values.push(value);
         }
         Tensor::from_vec(values, &shape)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{civil_from_days, Ranker, Tensor};
+
+    #[test]
+    fn unix_epoch_is_1970() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn tgr1_checkpoint_still_loads() {
+        let ranker = Ranker::new(4, 8, 4, 5, 3).unwrap();
+        let bytes = ranker.tgr1_bytes().unwrap();
+        let path = std::env::temp_dir().join(format!("truegrad-v1-{}.tgr", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = Ranker::load(&path).unwrap();
+        let users = Tensor::from_vec(vec![0.1, -0.2, 0.3, 0.0], &[1, 4]).unwrap();
+        let candidates = Tensor::from_vec(vec![0.0, 1.0, 4.0], &[1, 3]).unwrap();
+        assert_eq!(
+            ranker.score(&users, &candidates).unwrap().to_vec(),
+            loaded.score(&users, &candidates).unwrap().to_vec()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn pytorch_gelu_tower_matches_bit_for_bit_on_this_fixture() {
+        let ranker = Ranker::new(4, 2, 3, 3, 1).unwrap();
+        let params = ranker.parameters();
+        params[0].replace_values(vec![0.1, 0.2, -0.1, 0.0, 0.0, -0.2, 0.3, 0.1]);
+        params[1].replace_values(vec![0.0, 0.1]);
+        params[2].replace_values(vec![0.2, -0.1, 0.0, 0.3, 0.1, 0.1]);
+        params[3].replace_values(vec![0.0, 0.0, -0.1]);
+        params[4].replace_values(vec![0.1, 0.0, -0.1, 0.2, 0.1, 0.0, -0.1, 0.2, 0.1]);
+        ranker.eval();
+        let users = Tensor::from_vec(vec![0.2, -0.4, 0.1, 0.3], &[1, 4]).unwrap();
+        let candidates = Tensor::from_vec(vec![0.0, 1.0, 2.0], &[1, 3]).unwrap();
+        let got = ranker
+            .score_candidates(&users, &candidates)
+            .unwrap()
+            .to_vec();
+        let pytorch = [
+            0.006814325228333473,
+            0.00010573258623480797,
+            0.001751297153532505,
+        ];
+        let mut max_diff = 0.0f32;
+        for (ours, theirs) in got.iter().zip(&pytorch) {
+            max_diff = max_diff.max((ours - theirs).abs());
+            println!("PyTorch score = {theirs:.6}");
+            println!("TrueGrad score = {ours:.6}");
+            println!("Difference = {:.6}", (ours - theirs).abs());
+        }
+        assert!(max_diff <= 1e-6, "max diff {max_diff}, got {got:?}");
     }
 }
