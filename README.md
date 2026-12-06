@@ -191,10 +191,9 @@ One core of an Apple M5 Pro, macOS. Candle 0.11.1. tch-rs 0.27 on libtorch
 Candle and libtorch multiply faster: they use fused multiply-add and
 vendor BLAS, which round differently from one machine to the next. truegrad
 gives up that last factor to keep every score bit-identical across releases
-and machines. Its load also hashes the weights and checks every shape.
-Arm CPUs hash with the SHA-2 instructions; on x86-64 the hash is portable
-code, so load is slower there. Re-run the script on the machine you want to
-quote.
+and machines. Its load also hashes the weights and checks every shape,
+using the CPU's SHA-256 instructions on Arm (SHA-2) and x86-64 (SHA-NI) when
+it has them. Re-run the script on the machine you want to quote.
 
 ## Scope
 

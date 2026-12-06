@@ -52,7 +52,32 @@ fn compress(state: &mut [u32; 8], blocks: &[u8]) {
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::available() {
+            // SAFETY: `available` detected SHA, SSSE3, and SSE4.1 just above.
+            unsafe { x86::compress(state, blocks) };
+            return;
+        }
+    }
     compress_portable(state, blocks);
+}
+
+/// Whether [`sha256`] runs on SHA-256 instructions on this CPU.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hardware_accelerated() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("sha2")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::available()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        false
+    }
 }
 
 fn compress_portable(state: &mut [u32; 8], blocks: &[u8]) {
@@ -158,9 +183,78 @@ pub(crate) fn hex(digest: &[u8; 32]) -> String {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::K;
+    use std::arch::x86_64::*;
+
+    pub(super) fn available() -> bool {
+        is_x86_feature_detected!("sha")
+            && is_x86_feature_detected!("ssse3")
+            && is_x86_feature_detected!("sse4.1")
+    }
+
+    /// SHA-256 with the x86 SHA extensions.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support SHA, SSSE3, and SSE4.1; see [`available`].
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
+        debug_assert_eq!(blocks.len() % 64, 0);
+        // Big-endian words within each 16-byte lane.
+        let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+        // The instructions keep the state as (A, B, E, F) and (C, D, G, H).
+        let dcba = _mm_loadu_si128(state.as_ptr().cast());
+        let hgfe = _mm_loadu_si128(state.as_ptr().add(4).cast());
+        let cdab = _mm_shuffle_epi32(dcba, 0xB1);
+        let efgh = _mm_shuffle_epi32(hgfe, 0x1B);
+        let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+        let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+        for block in blocks.chunks_exact(64) {
+            let saved_abef = abef;
+            let saved_cdgh = cdgh;
+            let ptr = block.as_ptr().cast::<__m128i>();
+            let mut msg = [
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr), swap),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(1)), swap),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(2)), swap),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(3)), swap),
+            ];
+            for group in 0..16 {
+                if group >= 4 {
+                    // W[t..t+4] from W[t-16..t]: msg holds the last four groups.
+                    let oldest = msg[group % 4];
+                    let next = msg[(group + 1) % 4];
+                    let third = msg[(group + 2) % 4];
+                    let newest = msg[(group + 3) % 4];
+                    let partial = _mm_add_epi32(
+                        _mm_sha256msg1_epu32(oldest, next),
+                        _mm_alignr_epi8(newest, third, 4),
+                    );
+                    msg[group % 4] = _mm_sha256msg2_epu32(partial, newest);
+                }
+                // Four rounds: two per instruction, with W + K for each pair.
+                let round_keys = _mm_loadu_si128(K.as_ptr().add(group * 4).cast());
+                let words = _mm_add_epi32(msg[group % 4], round_keys);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, words);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(words, 0x0E));
+            }
+            abef = _mm_add_epi32(abef, saved_abef);
+            cdgh = _mm_add_epi32(cdgh, saved_cdgh);
+        }
+        let feba = _mm_shuffle_epi32(abef, 0x1B);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+        let dcba = _mm_blend_epi16(feba, dchg, 0xF0);
+        let hgef = _mm_alignr_epi8(dchg, feba, 8);
+        _mm_storeu_si128(state.as_mut_ptr().cast(), dcba);
+        _mm_storeu_si128(state.as_mut_ptr().add(4).cast(), hgef);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compress_portable, digest_with, hex, sha256};
+    use super::{compress_portable, digest_with, hardware_accelerated, hex, sha256};
 
     #[test]
     fn fips_vectors() {
@@ -196,6 +290,19 @@ mod tests {
             let fast = sha256(&data[..len]);
             let portable = digest_with(&data[..len], compress_portable);
             assert_eq!(fast, portable, "length {len}");
+        }
+    }
+
+    /// CI sets `TRUEGRAD_REQUIRE_SHA_HW=1` on machines that have SHA-256
+    /// instructions, so a green run proves the hardware path, not only the
+    /// portable fallback, matched the vectors above.
+    #[test]
+    fn hardware_path_runs_where_ci_requires_it() {
+        if std::env::var_os("TRUEGRAD_REQUIRE_SHA_HW").is_some() {
+            assert!(
+                hardware_accelerated(),
+                "this CPU did not take the SHA-256 hardware path"
+            );
         }
     }
 }
