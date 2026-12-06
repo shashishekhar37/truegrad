@@ -2,7 +2,7 @@
 //!
 //! Training uses BPR. The metric is MRR on a shelf of candidates.
 //!
-//! `cargo run --example youtube`
+//! `cargo run --example watch_next`
 
 use truegrad::{AdamW, Ranker, Tensor};
 
@@ -86,7 +86,7 @@ fn main() -> truegrad::Result<()> {
         loss.backward()?;
         opt.step()?;
     }
-    let path = std::env::temp_dir().join("truegrad-youtube.tgr");
+    let path = std::env::temp_dir().join("truegrad-watch-next.tgr");
     ranker.stamp(60);
     ranker.save(&path)?;
     let served = Ranker::load(&path)?;

@@ -3,7 +3,7 @@
 //! The labels are synthetic. The training loop, the checkpoint, and the metrics
 //! are the ones a shelf service would call.
 //!
-//! `cargo run --example netflix`
+//! `cargo run --example home_shelf`
 
 use truegrad::{AdamW, Ranker, Tensor};
 
@@ -116,7 +116,7 @@ fn main() -> truegrad::Result<()> {
     }
     ranker.eval();
     ranker.stamp(40);
-    let path = std::env::temp_dir().join("truegrad-netflix.tgr");
+    let path = std::env::temp_dir().join("truegrad-home-shelf.tgr");
     ranker.save(&path)?;
     let served = Ranker::load(&path)?;
     let report = ranker.verify_serving_equivalence_with(
@@ -140,6 +140,7 @@ fn main() -> truegrad::Result<()> {
     );
     println!("top title on the first shelf: {}", top.ids.to_vec()[0]);
     println!("{report}");
+    println!("{}", Ranker::validate_checkpoint(&path)?);
     if report.max_abs_diff != 0.0 || !top.scores.to_vec().iter().all(|value| value.is_finite()) {
         eprintln!("checkpoint scores drifted or a score was not finite");
         std::process::exit(1);

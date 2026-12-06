@@ -86,15 +86,26 @@ impl std::fmt::Display for Report {
     }
 }
 
+/// Median milliseconds per call over 11 batches of `rounds` calls, after
+/// `warmup` calls and at least 300 ms of warm-up so the core is at speed.
 fn time_ms(warmup: u32, rounds: u32, mut body: impl FnMut()) -> f64 {
-    for _ in 0..warmup {
+    let warm = Instant::now();
+    let mut calls = 0;
+    while calls < warmup || warm.elapsed().as_millis() < 300 {
         body();
+        calls += 1;
     }
-    let started = Instant::now();
-    for _ in 0..rounds {
-        body();
-    }
-    started.elapsed().as_secs_f64() * 1_000.0 / f64::from(rounds)
+    let mut samples: Vec<f64> = (0..11)
+        .map(|_| {
+            let started = Instant::now();
+            for _ in 0..rounds {
+                body();
+            }
+            started.elapsed().as_secs_f64() * 1_000.0 / f64::from(rounds)
+        })
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
 }
 
 fn top_ids(scores: &[f32], k: usize) -> Vec<usize> {
@@ -107,6 +118,7 @@ fn top_ids(scores: &[f32], k: usize) -> Vec<usize> {
     order
 }
 
+/// Peak resident memory of this process, in KiB.
 fn rss_kib() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
@@ -119,6 +131,30 @@ fn rss_kib() -> u64 {
                 .unwrap_or(0);
         }
     }
+    peak_rss_getrusage()
+}
+
+#[cfg(unix)]
+fn peak_rss_getrusage() -> u64 {
+    // SAFETY: `getrusage` writes one `rusage` struct into the zeroed value.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return 0;
+        }
+        usage
+    };
+    let max = usage.ru_maxrss as u64;
+    // macOS reports bytes; Linux and the BSDs report KiB.
+    if cfg!(target_os = "macos") {
+        max / 1024
+    } else {
+        max
+    }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_getrusage() -> u64 {
     0
 }
 

@@ -14,9 +14,13 @@ export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export RAYON_NUM_THREADS=1
 export LIBTORCH_BYPASS_VERSION_CHECK="${LIBTORCH_BYPASS_VERSION_CHECK:-1}"
-export CXX="${CXX:-g++}"
-export CC="${CC:-gcc}"
-export RUSTFLAGS="${RUSTFLAGS:--C linker=gcc}"
+if [ "$(uname -s)" = "Linux" ]; then
+  export CXX="${CXX:-g++}"
+  export CC="${CC:-gcc}"
+  export RUSTFLAGS="${RUSTFLAGS:--C linker=gcc}"
+else
+  export DYLD_LIBRARY_PATH="${LIBTORCH:+${LIBTORCH}/lib}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
 # Each library is its own binary so the memory figure is not libtorch
 # mapped into the truegrad run.
 cargo +stable build --release --no-default-features

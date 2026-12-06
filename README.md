@@ -1,77 +1,119 @@
 # truegrad
 
-The expensive production bug is two copies of the scoring function.
+[![crates.io](https://img.shields.io/crates/v/truegrad.svg)](https://crates.io/crates/truegrad)
+[![docs.rs](https://img.shields.io/docsrs/truegrad)](https://docs.rs/truegrad)
+[![CI](https://github.com/shashishekhar37/truegrad/actions/workflows/ci.yml/badge.svg)](https://github.com/shashishekhar37/truegrad/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/truegrad.svg)](#license)
 
-A recommendation model is trained in one library and served by another. The copies disagree on a GELU, a dropout mask, or a feature mean, and the title the notebook ranked first is not the title the app shows. truegrad is one function and one file. Training calls `score`. The service calls `load` and the same `score`. `verify_serving_equivalence` requires the f32 scores to match. `validate_checkpoint` rejects a file that is truncated, the wrong shape, or whose bytes no longer match the stored hash.
+A slate ranker in Rust that serves the checkpoint it trained, with the same
+f32 scores in training and in the request.
 
-The software addresses a longstanding engineering challenge in machine learning: a recommendation model has to behave the same way during training and in the production request. The framework verifies that equivalence and refuses a corrupted or incompatible checkpoint.
+The expensive production bug in a recommender is two copies of the scoring
+function. The notebook uses PyTorch's erf GELU; the service uses a tanh
+approximation, or a different feature mean, or forgets to turn dropout off.
+On one title the notebook says 0.82 and the service says 0.79. Offline NDCG
+goes up; the A/B test stays flat.
 
-A retriever has already chosen the shelf. `Ranker::score` turns one household vector and those title ids into one score per title. GELU in the user tower is the exact erf form, and the forward value and the gradient of every shipped tensor operation match PyTorch 2.15.
+truegrad is one function and one file. Training calls `Ranker::score`, runs
+`backward`, and steps AdamW. `Ranker::save` writes a hashed checkpoint. The
+service calls `Ranker::load` and the same `score`.
+`verify_serving_equivalence` requires the f32 scores to match, and
+`validate_checkpoint` rejects a file that is truncated, has the wrong
+shapes, or whose bytes no longer match the stored hash.
 
 ```rust
+use truegrad::{Ranker, Tensor};
+
 fn main() -> truegrad::Result<()> {
-    let ranker = truegrad::Ranker::new(4, 8, 4, 5, 1)?;
-    let users = truegrad::Tensor::from_vec(vec![0.2, -0.1, 0.0, 0.4, 0.3, 0.1, -0.2, 0.5], &[2, 4])?;
-    let candidates = truegrad::Tensor::from_vec(vec![0.0, 1.0, 2.0, 3.0, 1.0, 4.0], &[2, 3])?;
-    let scores = ranker.score(&users, &candidates)?;
+    let ranker = Ranker::new(4, 8, 4, 5, 1)?; // 4 features, hidden 8, dim 4, 5 titles
+    let users = Tensor::from_vec(vec![0.2, -0.1, 0.0, 0.4, 0.3, 0.1, -0.2, 0.5], &[2, 4])?;
+    let shelves = Tensor::from_vec(vec![0.0, 1.0, 2.0, 3.0, 1.0, 4.0], &[2, 3])?;
+
+    ranker.eval();
+    let scores = ranker.score(&users, &shelves)?;
     ranker.save("ranker.tgr")?;
-    let served = truegrad::Ranker::load("ranker.tgr")?;
-    println!("{:?}", served.score(&users, &candidates)?.to_vec());
-    assert_eq!(scores.to_vec(), served.score(&users, &candidates)?.to_vec());
+
+    let served = Ranker::load("ranker.tgr")?;
+    assert_eq!(scores.to_vec(), served.score(&users, &shelves)?.to_vec());
     Ok(())
 }
 ```
 
-`cargo run --example ranker` is the training job: 48 titles, shelves of 8, 40 AdamW steps, then a reload. It prints held-out loss and hit@1, and it exits with an error if training does not lift the shelf or the loaded scores differ. Each training row is a household feature vector, the title ids on that shelf, and the column that was played. The played value is a column index, not a title id.
-
 ## Install
 
-From a clone of this repository:
-
 ```bash
-cargo test
-cargo run --example ranker
+cargo add truegrad
 ```
 
-Publishing to [crates.io](https://crates.io/) is one command after you log in with your own token. See [Publish](#publish-to-cratesio) below. This repository does not publish the crate for you.
+or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-truegrad = "0.4"
+truegrad = "0.5"
 ```
 
-Rust 1.83 or newer.
+Rust 1.83 or newer. The only dependency is `libm`.
+
+## What it guarantees, and how that is checked
+
+| Guarantee | Checked by |
+| --- | --- |
+| Every op's forward value and gradient match PyTorch 2.15 within `2e-5`. | `tests/pytorch.rs` reads `tests/fixtures/pytorch.txt`, which `scripts/pytorch_fixtures.py` writes from PyTorch. CI reruns the script against PyTorch and fails if a number moved. |
+| Gradients are right even where PyTorch is not consulted. | `tests/gradcheck.rs`: central finite differences. |
+| A score is the same f32 bits on every call, every thread, and every release. | `tests/compat.rs` loads a checkpoint written by 0.4.0 and requires 0.4.0's exact scores; re-running 0.4.0's training steps must give the same weight hash. `tests/threads.rs` scores one shared model from 8 threads. |
+| A damaged checkpoint is an error, never a model and never a panic. | `tests/corruption.rs` truncates a checkpoint at every length and flips every byte. |
+| NaN and infinity never get in. | `Tensor::from_vec` refuses them; `AdamW::step` checks every gradient before writing any weight; scores are checked before they are returned. |
+
+The kernels are written so the speed comes from register tiling, not from
+reordering a sum. A faster release does not move a score.
 
 ## Ranking
 
 `Ranker::builder` adds the pieces a shelf model actually uses.
 
-- Hidden layers, exact-erf GELU between them, and dropout. `eval` skips dropout, so a request does not draw a new mask.
-- `fit_feature_norm` stores a per-feature mean and inverse standard deviation in the checkpoint. A zero-variance column uses `1e-6`.
-- `user_embedding` and `context_embedding`. `unknown_item_id` and `unknown_user_id` send any id outside the table to a reserved row instead of failing the request.
-- `score_candidates` scores a slate that can differ per row. `score_shared` encodes one shelf once and dots it with the whole batch. `rank_top_k` returns the highest titles in that slate. `retrieve_and_rank` scores the real catalog and returns the top `k`, leaving the unknown row out.
-- `bpr_loss` is the pairwise logistic loss. `loss` remains cross-entropy over a slate.
-- `ndcg_at_k`, `mean_average_precision`, `mrr`, `precision_at_k`, and `recall_at_k`.
+- Hidden layers with exact-erf GELU between them, and dropout. `eval` turns
+  dropout off, so a request does not draw a new mask. `load` returns a model
+  already in eval mode.
+- `fit_feature_norm` stores a per-feature mean and inverse standard
+  deviation in the checkpoint. A zero-variance column uses `1e-6`.
+- `user_embedding` and `context_embedding`. `unknown_item_id` and
+  `unknown_user_id` send an id outside the table to a reserved row instead of
+  failing the request.
+- `score_candidates` scores a slate that can differ per row. `score_shared`
+  encodes one shelf once for the whole batch. `rank_top_k` returns the best
+  titles in each slate. `retrieve_and_rank` scores the whole catalog and
+  returns the top `k`, leaving the unknown row out.
+- `loss` is cross-entropy over a slate. `bpr_loss` is the pairwise logistic
+  loss.
+- `ndcg_at_k`, `mean_average_precision`, `mrr`, `precision_at_k`, and
+  `recall_at_k`.
 
 ```bash
-cargo run --example streaming
-cargo run --example netflix
-cargo run --example youtube
-cargo run --example news
+cargo run --release --example ranker      # train, save, reload, check
+cargo run --release --example streaming   # retrieve 500, rank 20, explain
+cargo run --release --example home_shelf  # device context, two hidden layers, dropout
+cargo run --release --example watch_next  # user ids, BPR, MRR
+cargo run --release --example news        # feature norm, a cold-start article id
 ```
 
-`streaming` is the request a service actually sees. A user arrives, a retriever has returned 500 title ids, and the ranker returns the top 20 plus the feature that moved the winning score. `netflix`, `youtube`, and `news` are synthetic catalogs. Each one demonstrates end-to-end training, evaluation, save/load validation, and inference. They do not report an accuracy number, because a synthetic shelf can be made to look as good as the generator allows.
+`streaming` is the request a service sees: a user arrives, a retriever has
+returned 500 title ids, and the ranker returns the top 20 and the feature
+that moved the winning score. The other examples train on synthetic
+catalogs. They show training, evaluation, checkpoint validation, and
+inference end to end; they do not report an accuracy number, because a
+synthetic shelf looks as good as its generator allows.
 
 ## Why a title won
 
-`explain` puts each user feature back to its stored mean, one at a time, and records how the score of one title moves. A positive contribution means the real feature raised that score. The tower is not linear, so the contributions do not add up to the score.
+`explain` puts each user feature back to its stored mean, one at a time, and
+records how the score of one title moves. A positive contribution means the
+real feature raised the score. The tower is not linear, so the contributions
+do not add up to the score.
 
 ```rust
-let why = ranker.explain(&users, &item_ids)?;
-let contributions = ranker.feature_contributions(&users, &item_ids)?;
+let why = ranker.explain(&users, &item_ids)?; // item_ids: [batch], one title per row
+println!("{:?}", why.contributions.to_vec());  // [batch, user_dim]
 ```
-
-`item_ids` is `[batch]`, one title per row. Dropout is off for this call.
 
 ## Train the file you serve
 
@@ -82,59 +124,31 @@ let card = Ranker::validate_checkpoint("ranker.tgr")?;
 println!("{}", card.to_json());
 ```
 
-`verify_serving_equivalence` scores in eval mode, writes the checkpoint, loads it, and requires the same f32 values. `model_hash` is the SHA-256 of the weight bytes. `validate_checkpoint` checks the magic, the sizes, every tensor name and shape, and that hash. A short file, trailing bytes, or a flipped weight is an error. `metadata` returns the card:
+`verify_serving_equivalence` scores in eval mode, writes the checkpoint,
+loads it, and requires the same f32 values. `model_hash` is the SHA-256 of
+the weight bytes. `validate_checkpoint` checks the magic, the sizes, every
+tensor name and shape, and that hash. The card from
+`cargo run --release --example home_shelf`:
 
 ```json
-{"format":2,"version":"0.4.0","embedding_dim":8,"features":8,"catalog":24,"hidden":[24,12],"dropout":0.1,"trained_steps":40,"trained_at":"2026-12-06T02:12:08Z","model_hash":"43c8a4f01241d183258e1bdc3fa2214606d71e5a4cd58a257811f79a6a91c9b3"}
+{"format":2,"version":"0.5.0","embedding_dim":8,"features":8,"catalog":24,"hidden":[24,12],"dropout":0.1,"user_table":0,"context_table":4,"unknown_items":false,"unknown_users":false,"trained_steps":40,"trained_at":"2026-12-06T03:48:49Z","model_hash":"7a186dfa9b0f879bba06436671a75f71b39d5b2d224b6cc7804f98af773eba13"}
 ```
 
-`trained_at` is UTC. `0.2` files (`TGR1`) still load. New files are `TGR2`.
+New files are `TGR2`. `TGR1` files from 0.2 still load. `save` writes a
+temporary file, syncs it, and renames it into place, so a crash never leaves
+half a checkpoint at the path the service reads.
 
-One fixed tower, checked against PyTorch 2.15, prints:
+## Serving
 
-```text
-PyTorch score = 0.006814
-TrueGrad score = 0.006814
-Difference = 0.000000
-```
+A `Ranker` is `Send + Sync`. Load it once and share it, for example in an
+`Arc`, across request threads. The title table is read in place: a request
+copies only the rows on its own shelf, never the catalog, so a large catalog
+costs one table in memory however many threads score against it.
 
-The same three-way line holds for the other two titles in that fixture (`0.000106` and `0.001751`).
-
-## What a caller gets
-
-- `Ranker`: a user tower (`Linear`, exact-erf GELU, `Linear`) and a title embedding. The score is a dot product over the titles on the shelf.
-- A `TGR1` checkpoint. `save` syncs a temporary file and renames it into place. `load` checks the magic, the sizes, every tensor name and shape, and refuses a truncated file, trailing bytes, or a non-finite weight.
-- Inputs that fail closed. `Tensor::from_vec` refuses NaN and infinity. `AdamW::step` checks every gradient before it writes any weight, so one bad batch does not leave a half-updated model.
-- One concrete `Tensor`, and a reverse-mode gradient for add, multiply, matrix multiply, sum, ReLU, GELU, softmax, layer norm, embedding, mean squared error, and cross-entropy.
-- AdamW with PyTorch's defaults: betas `(0.9, 0.999)`, epsilon `1e-8`, weight decay `0.01`.
-- A test that replays PyTorch 2.15 numbers, plus a finite-difference check that does not trust those files.
-
-Class ids and embedding ids are whole numbers stored in f32, which is exact through 16,777,216. A catalog of a million titles at 64 dimensions fits in one checkpoint. Larger than that is refused rather than allocated.
-
-## Use cases
-
-**A rail ranker.** A household opens the app. A retriever has already chosen about a hundred titles. `Ranker::score` turns one user vector and those title ids into a hundred scores, and the app shows the top ten. Training calls `score` with `backward`. The recs service loads `ranker.tgr` and calls `score`. The GELU formula is the PyTorch one, so a score of 0.82 in the nightly job is a score of 0.82 on the request.
-
-**A model that lives inside a Rust service.** The binary that answers the request is the binary that can fine-tune the same linear layer or embedding on a fresh batch. No Python process sits beside it, and the memory layout is the `Vec<f32>` you allocated.
-
-**A check before a serving rewrite.** If a team already has a PyTorch ranker and a hand-written scorer in the service, they can run one batch through both this crate and PyTorch. The crate's tests treat a mismatch larger than `2e-5` as a failure. That is the gap that swaps two titles on a rail.
-
-**A set-top or a phone build.** The scoring path is Rust and f32. A box that cannot start a Python interpreter can still dot a user vector with a shelf of title vectors.
-
-## How this helps a production recommendation system
-
-Take a home-screen or video-on-demand team at a company the size of Cox or Disney. The model in front of the subscriber is small: an embedding per title, a vector for the household, a short network. The catalog is thousands to a few tens of thousands of titles, not a web-scale id space.
-
-The expensive production bug is two copies of that function. The notebook uses PyTorch's erf GELU. The service uses a tanh approximation. On one title the notebook says 0.82 and the service says 0.79. The next title goes the other way. The notebook ranks the first title higher. The app shows the second title first. Offline NDCG, computed with the notebook, goes up. The A/B test, computed with the service, stays flat.
-
-`truegrad` is the copy both sides call.
-
-1. Export a batch of household vectors, the title ids on each shelf, and the column that was played.
-2. `Ranker::loss` is cross-entropy over that shelf. `AdamW::step` writes the new weights, or refuses the step if a gradient is not finite.
-3. `Ranker::save` writes `ranker.tgr`. The service starts by calling `Ranker::load`. Scoring a hundred candidates is one user tower and one batched dot product.
-4. Compare one batch of the underlying ops with PyTorch. Those checks live in `tests/pytorch.rs`.
-
-The retriever that produced the hundred titles can stay the system the company already runs. The multi-GPU job that trains a giant retrieval model on the full play log stays in PyTorch. This library is the last function in the chain: user vector and candidate vectors in, scores out, same numbers in training and in the request.
+Class ids and embedding ids are whole numbers stored in f32, which is exact
+through 16,777,216. A catalog of a million titles at 64 dimensions fits in one
+checkpoint; a tensor larger than 64 million values is refused rather than
+allocated.
 
 ## Operations
 
@@ -146,49 +160,70 @@ The retriever that produced the hundred titles can stay the system the company a
 | `relu`, `gelu` | `torch.relu`, `nn.GELU` (exact erf) |
 | `softmax` | `torch.softmax` on the last dimension |
 | `layer_norm` | `F.layer_norm`, epsilon `1e-5`, affine weight and bias |
+| `transpose`, `reshape` | `x.transpose(-1, -2)`, `x.reshape` (a view) |
 | `Tensor::embedding` | `F.embedding` |
 | `mse` | `F.mse_loss`, mean reduction |
 | `cross_entropy` | `F.cross_entropy`, mean over the batch |
-| `AdamW` | `torch.optim.AdamW` |
-
-`transpose` swaps the last two dimensions. `reshape` keeps the same values. `Linear` stores its weight as `[out, in]`, matching `nn.Linear`.
-
-## Publish to crates.io
-
-The crate name `truegrad` was free when this package was prepared. Confirm that before you publish, because crates.io names are permanent.
-
-1. Create a crates.io account and an API token: <https://crates.io/settings/tokens>.
-2. From this directory:
-
-```bash
-cargo login
-cargo publish --dry-run
-cargo publish
-```
-
-`cargo login` stores the token in your cargo credentials. Do not put the token in the repository or in a chat. `cargo publish` uploads version `0.4.0` under your account. A later change is a new version number; crates.io does not replace an uploaded version. `0.3.0` is the ranker with metrics and `TGR2`. `0.4.0` adds `explain`, the streaming request example, and the comparison harness.
-
-This package was checked with `cargo publish --dry-run` locally. Uploading still has to be you, because the token belongs to your crates.io user.
+| `bpr` | `F.softplus(-(pos - neg)).mean()` |
+| `dropout` | `F.dropout` in training mode, with its own seeded mask |
+| `Linear` | `nn.Linear`, weight stored as `[out, in]` |
+| `AdamW` | `torch.optim.AdamW`, betas `(0.9, 0.999)`, epsilon `1e-8`, weight decay `0.01` |
 
 ## Benchmark
 
-`compare/run.sh` builds three release binaries, one library each, and times the same forward: width 64, erf GELU, one CPU thread, 10 warmup calls, 100 measured calls. The shelf scores 64 users against 100 titles. The request scores one user against 500 titles and keeps the top 20. Load is that library reading a checkpoint of the same weights. Peak resident memory is the process that contains only that library.
+`compare/run.sh` builds one release binary per library and times the same
+forward: width 64, a hidden layer of 64, erf GELU, one CPU thread. The shelf
+call scores 64 users against 100 titles. The request call scores one user
+against 500 titles and keeps the top 20. Load reads that library's own
+checkpoint of the same weights. Each figure is the median of 11 batches after
+a 300 ms warm-up.
 
-Measured on this Linux machine. Re-run the script on the machine you want to quote. Candle is 0.11.1 with its own GEMM. tch-rs is 0.27, linked to PyTorch 2.15, and the tensors stay on CPU.
+One core of an Apple M5 Pro, macOS. Candle 0.11.1. tch-rs 0.27 on libtorch
+2.15, CPU tensors.
 
-| Task | truegrad | Candle 0.11.1 | tch-rs 0.27 |
-| --- | --- | --- | --- |
-| Score 64 × 100 | 0.907 ms | 0.040 ms | 0.025 ms |
-| Throughput | 1,102 calls/s | 25,189 calls/s | 39,946 calls/s |
-| One user, 500 titles, top 20 | 0.067 ms | 0.012 ms | 0.015 ms |
-| Load the checkpoint | 0.670 ms | 0.043 ms | 0.063 ms |
-| Checkpoint | 162,063 bytes | 161,280 bytes | 164,435 bytes |
-| Process peak RSS | 3.4 MB | 3.9 MB | 368 MB |
+| | truegrad 0.5 | truegrad 0.4 | Candle 0.11.1 | tch-rs 0.27 |
+| --- | --- | --- | --- | --- |
+| Score 64 users × 100 titles | 0.053 ms | 0.894 ms | 0.032 ms | 0.012 ms |
+| One user, 500 titles, top 20 | 0.012 ms | 0.046 ms | 0.0085 ms | 0.0056 ms |
+| Load the checkpoint | 0.137 ms | 0.456 ms | 0.030 ms | 0.052 ms |
+| Peak process memory | 3.3 MB | 3.3 MB | 3.3 MB | 88 MB |
 
-truegrad's load also checks the hash and every tensor shape. Candle and tch-rs are faster at the multiply. The truegrad process is about 3.4 MB. The tch-rs process, because it maps libtorch, is 368 MB. A single request of 500 titles is 0.067 ms in a truegrad release build, which is the call in `cargo run --release --example streaming`.
+Candle and libtorch multiply faster: they use fused multiply-add and
+vendor BLAS, which round differently from one machine to the next. truegrad
+gives up that last factor to keep every score bit-identical across releases
+and machines. Its load also hashes the weights and checks every shape.
+Arm CPUs hash with the SHA-2 instructions; on x86-64 the hash is portable
+code, so load is slower there. Re-run the script on the machine you want to
+quote.
 
-## Scope of 0.4
+## Scope
 
-CPU, f32, one thread. The ranker is the last function in the chain: household features, optional user and context ids, and a shelf of title ids in, scores out. The retriever that built the shelf, the feature store, and a multi-GPU retrieval model stay where they are.
+CPU, f32, one thread per call. The ranker is the last function in the
+chain: household features, optional user and context ids, and a shelf of
+title ids in; scores out. The retriever that built the shelf, the feature
+store, and a large retrieval model trained on the full play log stay where
+they are.
 
-Matrix multiply is a plain kernel, which is the right size for a shelf of about a hundred titles. One training step at a time is the contract. Load a fresh `Ranker` in the request process and call `eval`, which `load` already does. A CUDA backend is a later crate, and it has to pass the same PyTorch comparisons before it ships.
+A GPU backend would be a separate crate, and it would have to pass the same
+PyTorch fixtures before it ships.
+
+## Development
+
+```bash
+cargo test                           # everything, including the 0.4 compatibility fixture
+cargo clippy --all-targets -- -D warnings
+cargo run --release --example bench  # quick timing without other libraries
+
+# Regenerate or check the PyTorch reference numbers
+python3 -m venv .venv
+.venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+.venv/bin/pip install numpy==2.5.5
+.venv/bin/python scripts/pytorch_fixtures.py --check
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
