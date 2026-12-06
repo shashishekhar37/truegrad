@@ -21,7 +21,8 @@ pub use error::Error;
 pub use metrics::{mean_average_precision, mrr, ndcg_at_k, precision_at_k, recall_at_k};
 pub use nn::{AdamW, Embedding, Linear};
 pub use ranker::{
-    ModelCard, Query, Ranker, RankerBuilder, RankerConfig, Ranking, ServingReport, SlateBatch,
+    Explanation, ModelCard, Query, Ranker, RankerBuilder, RankerConfig, Ranking, ServingReport,
+    SlateBatch,
 };
 pub use tensor::{Rng, Tensor};
 

@@ -1,0 +1,15 @@
+[package]
+name = "truegrad-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Same-shelf timing for truegrad, Candle, and tch-rs"
+
+[dependencies]
+truegrad = { path = ".." }
+candle-core = { version = "=0.11.1", default-features = false, optional = true }
+tch = { version = "=0.27.0", optional = true }
+
+[features]
+candle = ["dep:candle-core"]
+tch = ["dep:tch"]

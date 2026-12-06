@@ -41,6 +41,24 @@ fn close(actual: &[f32], expected: &[f32]) {
 }
 
 #[test]
+fn explaining_a_zero_feature_does_not_move_the_score() {
+    let ranker = Ranker::builder(3, 2, 4)
+        .hidden_layers(&[])
+        .seed(2)
+        .build()
+        .unwrap();
+    let users = Tensor::from_vec(vec![0.4, 0.0, -0.2], &[1, 3]).unwrap();
+    let items = Tensor::from_vec(vec![1.0], &[1]).unwrap();
+    let explained = ranker.explain(&users, &items).unwrap();
+    assert_eq!(explained.contributions.shape(), &[1, 3]);
+    let parts = explained.contributions.to_vec();
+    assert!(parts[1].abs() < 1e-5, "{parts:?}");
+    assert!(explained.score.to_vec()[0].is_finite());
+    let again = ranker.feature_contributions(&users, &items).unwrap();
+    assert_eq!(again.to_vec(), parts);
+}
+
+#[test]
 fn dropout_and_bpr_match_finite_differences() {
     let input = Tensor::from_vec(vec![0.4, -0.7, 1.2, 0.05], &[4])
         .unwrap()

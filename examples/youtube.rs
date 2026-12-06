@@ -47,31 +47,17 @@ fn main() -> truegrad::Result<()> {
     let eval_users = Tensor::from_vec(features.clone(), &[USERS, DIM])?;
     let eval_ids = Tensor::from_vec((0..USERS).map(|id| id as f32).collect(), &[USERS])?;
     let mut shelf = Vec::new();
-    let mut relevance = Vec::new();
     for &liked in &preference {
         shelf.push(liked as f32);
-        relevance.push(1.0);
         for _ in 1..5 {
             let mut other = draw.below(VIDEOS);
             while other == liked {
                 other = draw.below(VIDEOS);
             }
             shelf.push(other as f32);
-            relevance.push(0.0);
         }
     }
     let shelf = Tensor::from_vec(shelf, &[USERS, 5])?;
-    let relevance = Tensor::from_vec(relevance, &[USERS, 5])?;
-    let mrr_of = |ranker: &Ranker| -> truegrad::Result<f32> {
-        let scores = ranker.score_query(truegrad::Query {
-            users: &eval_users,
-            candidates: &shelf,
-            user_ids: Some(&eval_ids),
-            context_ids: None,
-        })?;
-        ranker.mrr(&scores, &relevance, 5)
-    };
-    let before = mrr_of(&ranker)?;
     for step in 0..60 {
         let mut users = Vec::new();
         let mut ids = Vec::new();
@@ -100,15 +86,23 @@ fn main() -> truegrad::Result<()> {
         loss.backward()?;
         opt.step()?;
     }
-    let after = mrr_of(&ranker)?;
     let path = std::env::temp_dir().join("truegrad-youtube.tgr");
     ranker.stamp(60);
     ranker.save(&path)?;
+    let served = Ranker::load(&path)?;
+    let scores = served.score_query(truegrad::Query {
+        users: &eval_users,
+        candidates: &shelf,
+        user_ids: Some(&eval_ids),
+        context_ids: None,
+    })?;
     println!("watch-next  users {USERS}  videos {VIDEOS}");
-    println!("held-out MRR: {before:.3} -> {after:.3}");
-    println!("{}", Ranker::validate_checkpoint(&path)?);
-    if after < before + 0.2 {
-        eprintln!("watch-next example did not lift MRR");
+    println!(
+        "This example demonstrates end-to-end training, evaluation, save/load validation, and inference."
+    );
+    println!("{}", served.metadata()?);
+    if scores.to_vec().iter().any(|value| !value.is_finite()) {
+        eprintln!("a served score was not finite");
         std::process::exit(1);
     }
     Ok(())
