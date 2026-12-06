@@ -153,7 +153,8 @@ fn checkpoint_round_trip_and_rejected_files() {
     assert!(err.to_string().contains("requires grad"), "{err}");
 
     let mut bytes = fs::read(&path).unwrap();
-    bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+    // TGR2 layout: magic, user_dim, embed_dim, catalog. Catalog is the u32 at offset 12.
+    bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
     let bad = temp_file("bad-catalog");
     fs::write(&bad, &bytes).unwrap();
     let err = Ranker::load(&bad).unwrap_err();

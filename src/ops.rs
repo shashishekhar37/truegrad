@@ -447,6 +447,118 @@ impl Tensor {
             })),
         ))
     }
+
+    /// Inverted dropout. `probability` is the chance of zeroing a value.
+    /// The same `seed` repeats the mask. Serving code should skip this and
+    /// call the ranker in eval mode instead.
+    pub fn dropout(&self, probability: f32, seed: u64) -> Result<Tensor, Error> {
+        if !(0.0..1.0).contains(&probability) {
+            return Err(Error::new(
+                "dropout probability must be in the range 0.0..1.0",
+            ));
+        }
+        let values = self.values();
+        if probability == 0.0 {
+            let history = self.history();
+            return unary(self, values, self.shape(), move |grad| {
+                if let Some(history) = &history {
+                    history.acc(grad);
+                }
+            });
+        }
+        let scale = 1.0 / (1.0 - probability);
+        let mut rng_state = seed | 1;
+        let mut mask = Vec::with_capacity(values.len());
+        let mut out = Vec::with_capacity(values.len());
+        for value in &values {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let unit = ((rng_state >> 32) as f32 + 1.0) / (u32::MAX as f32 + 2.0);
+            let kept = if unit >= probability { scale } else { 0.0 };
+            mask.push(kept);
+            out.push(value * kept);
+        }
+        let history = self.history();
+        unary(self, out, self.shape(), move |grad| {
+            if let Some(history) = &history {
+                let next: Vec<f32> = grad
+                    .iter()
+                    .zip(&mask)
+                    .map(|(upstream, kept)| upstream * kept)
+                    .collect();
+                history.acc(&next);
+            }
+        })
+    }
+
+    /// Mean pairwise logistic loss, `mean(softplus(-(self - other)))`.
+    /// Both tensors must have the same shape. This is BPR.
+    pub fn bpr(&self, other: &Tensor) -> Result<Tensor, Error> {
+        if self.shape() != other.shape() {
+            return Err(Error::new(format!(
+                "bpr shapes must match, found {:?} and {:?}",
+                self.shape(),
+                other.shape()
+            )));
+        }
+        let positive = self.values();
+        let negative = other.values();
+        if positive.is_empty() {
+            return Err(Error::new("bpr expects at least one pair"));
+        }
+        let scale = positive.len() as f32;
+        let mut loss = 0.0;
+        let mut d_positive = Vec::with_capacity(positive.len());
+        let mut d_negative = Vec::with_capacity(positive.len());
+        for (left, right) in positive.iter().zip(&negative) {
+            let (value, grad) = softplus_neg(*left - *right);
+            loss += value;
+            d_positive.push(grad / scale);
+            d_negative.push(-grad / scale);
+        }
+        loss /= scale;
+        let left_h = self.history();
+        let right_h = other.history();
+        let parents = Tensor::parents(&[self, other]);
+        Ok(Tensor::record(
+            vec![loss],
+            vec![],
+            parents,
+            Some(Box::new(move |grad| {
+                let upstream = grad[0];
+                if let Some(history) = &left_h {
+                    history.acc(
+                        &d_positive
+                            .iter()
+                            .map(|value| value * upstream)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                if let Some(history) = &right_h {
+                    history.acc(
+                        &d_negative
+                            .iter()
+                            .map(|value| value * upstream)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            })),
+        ))
+    }
+}
+
+fn softplus_neg(x: f32) -> (f32, f32) {
+    // log(1 + exp(-x)), and its derivative -1 / (1 + exp(x)).
+    let value = if x >= 0.0 {
+        (-x).exp().ln_1p()
+    } else {
+        -x + x.exp().ln_1p()
+    };
+    let grad = if x >= 80.0 {
+        0.0
+    } else {
+        -1.0 / (1.0 + x.exp())
+    };
+    (value, grad)
 }
 
 fn unary(

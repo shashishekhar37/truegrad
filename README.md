@@ -33,10 +33,56 @@ Publishing to [crates.io](https://crates.io/) is one command after you log in wi
 
 ```toml
 [dependencies]
-truegrad = "0.2"
+truegrad = "0.3"
 ```
 
 Rust 1.83 or newer.
+
+## Ranking
+
+`Ranker::builder` adds the pieces a shelf model actually uses.
+
+- Hidden layers, exact-erf GELU between them, and dropout. `eval` skips dropout, so a request does not draw a new mask.
+- `fit_feature_norm` stores a per-feature mean and inverse standard deviation in the checkpoint. A zero-variance column uses `1e-6`.
+- `user_embedding` and `context_embedding`. `unknown_item_id` and `unknown_user_id` send any id outside the table to a reserved row instead of failing the request.
+- `score_candidates` scores a slate that can differ per row. `score_shared` encodes one shelf once and dots it with the whole batch. `rank_top_k` returns the highest titles in that slate. `retrieve_and_rank` scores the real catalog and returns the top `k`, leaving the unknown row out.
+- `bpr_loss` is the pairwise logistic loss. `loss` remains cross-entropy over a slate.
+- `ndcg_at_k`, `mean_average_precision`, `mrr`, `precision_at_k`, and `recall_at_k`.
+
+```bash
+cargo run --example netflix
+cargo run --example youtube
+cargo run --example news
+```
+
+`netflix` is a streaming shelf with a device context, two hidden layers, and dropout. On the synthetic held-out shelves, NDCG@3 went from 0.420 to 0.897. `youtube` trains user and video ids with BPR; MRR went from 0.397 to 1.000. `news` fits feature norm, accepts an unknown article id, and lifted recall@2 from 0.575 to 0.975. These are synthetic catalogs, not those companies' models.
+
+## Train the file you serve
+
+```rust
+let report = ranker.verify_serving_equivalence(&users, &candidates)?;
+println!("{report}");
+let card = Ranker::validate_checkpoint("ranker.tgr")?;
+println!("{}", card.to_json());
+```
+
+`verify_serving_equivalence` scores in eval mode, writes the checkpoint, loads it, and requires the same f32 values. `model_hash` is the SHA-256 of the weight bytes. `validate_checkpoint` checks the magic, the sizes, every tensor name and shape, and that hash. A short file, trailing bytes, or a flipped weight is an error. `metadata` returns the card:
+
+```json
+{"format":2,"version":"0.3.0","embedding_dim":8,"features":8,"catalog":24,"hidden":[24,12],"dropout":0.1,"trained_steps":40,"trained_at":"2026-12-06T02:12:08Z","model_hash":"43c8a4f01241d183258e1bdc3fa2214606d71e5a4cd58a257811f79a6a91c9b3"}
+```
+
+`trained_at` is UTC. `0.2` files (`TGR1`) still load. New files are `TGR2`.
+
+One fixed tower, checked against PyTorch 2.15, prints:
+
+```text
+PyTorch score = 0.006814
+TrueGrad score = 0.006814
+Difference = 0.000000
+```
+
+The same three-way line holds for the other two titles in that fixture (`0.000106` and `0.001751`).
 
 ## What a caller gets
 
@@ -104,12 +150,25 @@ cargo publish --dry-run
 cargo publish
 ```
 
-`cargo login` stores the token in your cargo credentials. Do not put the token in the repository or in a chat. `cargo publish` uploads version `0.2.0` under your account. A later change is a new version number; crates.io does not replace an uploaded version. `0.1.0` did not include the ranker or the checkpoint.
+`cargo login` stores the token in your cargo credentials. Do not put the token in the repository or in a chat. `cargo publish` uploads version `0.3.0` under your account. A later change is a new version number; crates.io does not replace an uploaded version. `0.2.0` is the first ranker. `0.3.0` adds the metrics, the pairwise loss, the embeddings, and the `TGR2` card.
 
 This package was checked with `cargo publish --dry-run` locally. Uploading still has to be you, because the token belongs to your crates.io user.
 
-## Scope of 0.2
+## Benchmark
 
-CPU, f32, one thread. The ranker is the last function in the chain: household features and a shelf of title ids in, scores out. The retriever that built the shelf, the feature store, and a multi-GPU retrieval model stay where they are.
+`cargo run --release --example bench` on this machine, one thread, release build:
 
-Matrix multiply is a plain kernel, which is the right size for a shelf of about a hundred titles. One training step at a time is the contract. Load a fresh `Ranker` in the request process instead of training on the request thread. A CUDA backend is a later crate, and it has to pass the same PyTorch comparisons before it ships.
+| Task | truegrad |
+| --- | --- |
+| Rank 100 candidates, batch 64, dim 64 | 0.974 ms |
+| Load the checkpoint | 0.246 ms |
+| Checkpoint file | 59,663 bytes |
+| `bench` binary | 628 KB |
+
+Candle and tch-rs are not linked, so this table does not invent a time for them. Re-run the example on the machine you want to quote.
+
+## Scope of 0.3
+
+CPU, f32, one thread. The ranker is the last function in the chain: household features, optional user and context ids, and a shelf of title ids in, scores out. The retriever that built the shelf, the feature store, and a multi-GPU retrieval model stay where they are.
+
+Matrix multiply is a plain kernel, which is the right size for a shelf of about a hundred titles. One training step at a time is the contract. Load a fresh `Ranker` in the request process and call `eval`, which `load` already does. A CUDA backend is a later crate, and it has to pass the same PyTorch comparisons before it ships.
