@@ -5,7 +5,9 @@ use crate::Error;
 /// the way `torch.nn.Linear` stores it.
 #[derive(Clone)]
 pub struct Linear {
+    /// `[out, in]`, as `torch.nn.Linear` stores it.
     pub weight: Tensor,
+    /// `[out]`.
     pub bias: Tensor,
 }
 
@@ -24,10 +26,12 @@ impl Linear {
         Self { weight, bias }
     }
 
+    /// `input @ weight.T + bias`. `input` is `[..., in]`; the result is `[..., out]`.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor, Error> {
-        input.matmul(&self.weight.transpose()?)?.add(&self.bias)
+        input.matmul_t(&self.weight)?.add(&self.bias)
     }
 
+    /// The weight and the bias, sharing storage with this layer.
     pub fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone(), self.bias.clone()]
     }
@@ -57,10 +61,12 @@ impl Linear {
 /// Row lookup. `weight` is `[table, dim]`.
 #[derive(Clone)]
 pub struct Embedding {
+    /// `[table, dim]`.
     pub weight: Tensor,
 }
 
 impl Embedding {
+    /// Normal rows scaled by `1/sqrt(dim)`. `seed` fixes the draw.
     pub fn new(table: usize, dim: usize, seed: u64) -> Self {
         let scale = 1.0 / (dim as f32).sqrt();
         let raw = Tensor::randn(&[table, dim], seed);
@@ -73,10 +79,12 @@ impl Embedding {
         Self { weight }
     }
 
+    /// Rows for whole-number `ids`. The result has `ids`'s shape plus `[dim]`.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor, Error> {
         Tensor::embedding(&self.weight, ids)
     }
 
+    /// The table, sharing storage with this layer.
     pub fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone()]
     }
@@ -107,6 +115,8 @@ pub struct AdamW {
 }
 
 impl AdamW {
+    /// Optimizes `params` with learning rate `lr`. Each one must be a leaf from
+    /// [`Tensor::requires_grad`].
     pub fn new(params: impl IntoIterator<Item = Tensor>, lr: f32) -> Self {
         let params: Vec<Tensor> = params.into_iter().collect();
         let moments = params
@@ -125,6 +135,7 @@ impl AdamW {
         }
     }
 
+    /// Decoupled weight decay. The default is `0.01`, as in `torch.optim.AdamW`.
     pub fn weight_decay(mut self, weight_decay: f32) -> Self {
         self.weight_decay = weight_decay;
         self

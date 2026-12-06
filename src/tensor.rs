@@ -53,14 +53,17 @@ impl Tensor {
         Ok(Self::from_parts(values, shape.to_vec(), None))
     }
 
+    /// A rank-0 tensor. Panics if `value` is not finite.
     pub fn scalar(value: f32) -> Self {
         Self::from_vec(vec![value], &[]).expect("scalar shape holds one value")
     }
 
+    /// A tensor of zeros.
     pub fn zeros(shape: &[usize]) -> Self {
         Self::from_vec(vec![0.0; numel(shape)], shape).expect("zeros length matches shape")
     }
 
+    /// A tensor of ones.
     pub fn ones(shape: &[usize]) -> Self {
         Self::from_vec(vec![1.0; numel(shape)], shape).expect("ones length matches shape")
     }
@@ -84,18 +87,22 @@ impl Tensor {
         }
     }
 
+    /// The dimensions, outermost first.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// The number of values.
     pub fn numel(&self) -> usize {
         numel(&self.shape)
     }
 
+    /// A row-major copy of the values.
     pub fn to_vec(&self) -> Vec<f32> {
         self.read(<[f32]>::to_vec)
     }
 
+    /// The value of a one-element tensor.
     pub fn item(&self) -> Result<f32, Error> {
         if self.numel() != 1 {
             return Err(Error::new(format!(
@@ -172,6 +179,16 @@ impl Tensor {
         Self::from_parts(values, shape, Some(History::op(parents, backward)))
     }
 
+    /// A tensor over the same storage with another shape of equal size.
+    pub(crate) fn view(&self, shape: Vec<usize>, history: Option<Arc<History>>) -> Self {
+        debug_assert_eq!(numel(&shape), self.numel());
+        Self {
+            data: Arc::clone(&self.data),
+            shape,
+            history,
+        }
+    }
+
     pub(crate) fn values(&self) -> Vec<f32> {
         self.to_vec()
     }
@@ -217,6 +234,7 @@ pub struct Rng {
 }
 
 impl Rng {
+    /// A generator with a fixed seed.
     pub fn new(seed: u64) -> Self {
         Self { state: seed | 1 }
     }
@@ -232,6 +250,7 @@ impl Rng {
         (self.next_u32() as f32 + 1.0) / (u32::MAX as f32 + 2.0)
     }
 
+    /// A standard normal value (Box-Muller).
     pub fn normal(&mut self) -> f32 {
         let u1 = (self.next_u32() as f32 + 1.0) / (u32::MAX as f32 + 2.0);
         let u2 = (self.next_u32() as f32 + 1.0) / (u32::MAX as f32 + 2.0);

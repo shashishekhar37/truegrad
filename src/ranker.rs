@@ -51,23 +51,38 @@ pub struct RankerConfig {
 /// Card returned by [`Ranker::metadata`] and [`Ranker::validate_checkpoint`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelCard {
+    /// Checkpoint format: 2 for `TGR2`, 1 for a `TGR1` file read by this release.
     pub format: u32,
+    /// Version of the truegrad crate that produced this card.
     pub version: String,
+    /// Width of the shared user and title embedding space.
     pub embedding_dim: usize,
+    /// Width of one household feature vector.
     pub features: usize,
+    /// Number of real title ids.
     pub catalog: usize,
+    /// Hidden layer widths of the user tower.
     pub hidden: Vec<usize>,
+    /// Dropout probability used in training.
     pub dropout: f32,
+    /// Real user ids in the user embedding, or 0 without one.
     pub user_table: usize,
+    /// Context ids in the context embedding, or 0 without one.
     pub context_table: usize,
+    /// Whether an out-of-range title id scores with a reserved row.
     pub unknown_items: bool,
+    /// Whether an out-of-range user id uses a reserved row.
     pub unknown_users: bool,
+    /// Optimizer steps recorded by [`Ranker::stamp`].
     pub trained_steps: u64,
+    /// UTC time recorded by [`Ranker::stamp`], as `YYYY-MM-DDTHH:MM:SSZ`, or empty.
     pub trained_at: String,
+    /// SHA-256 of the weight bytes, as 64 lowercase hex characters.
     pub model_hash: String,
 }
 
 impl ModelCard {
+    /// The card as one line of JSON.
     pub fn to_json(&self) -> String {
         format!(
             "{{\"format\":{},\"version\":\"{}\",\"embedding_dim\":{},\"features\":{},\"catalog\":{},\"hidden\":{},\"dropout\":{},\"user_table\":{},\"context_table\":{},\"unknown_items\":{},\"unknown_users\":{},\"trained_steps\":{},\"trained_at\":\"{}\",\"model_hash\":\"{}\"}}",
@@ -100,8 +115,11 @@ impl std::fmt::Display for ModelCard {
 /// `users` is `[batch, user_dim]`. `candidates` is `[batch, slate]` of title
 /// ids. `played_index` is `[batch]` and names the column that was played.
 pub struct SlateBatch {
+    /// Household features, `[batch, user_dim]`.
     pub users: Tensor,
+    /// Title ids on each shelf, `[batch, slate]`.
     pub candidates: Tensor,
+    /// Column of the played title in each row, `[batch]`. A column index, not a title id.
     pub played_index: Tensor,
 }
 
@@ -110,16 +128,22 @@ pub struct SlateBatch {
 /// `user_ids` and `context_ids` are `[batch]`. Pass `None` when the model
 /// was built without that embedding.
 pub struct Query<'a> {
+    /// Household features, `[batch, user_dim]`.
     pub users: &'a Tensor,
+    /// Title ids to score, `[batch, slate]`.
     pub candidates: &'a Tensor,
+    /// User ids, `[batch]`, when the model has a user embedding.
     pub user_ids: Option<&'a Tensor>,
+    /// Context ids such as a device or a row type, `[batch]`, when the model has a context embedding.
     pub context_ids: Option<&'a Tensor>,
 }
 
 /// Top titles and their scores, both shaped `[batch, k]`.
 #[derive(Clone, Debug)]
 pub struct Ranking {
+    /// Title ids, best first.
     pub ids: Tensor,
+    /// The score of each title in `ids`.
     pub scores: Tensor,
 }
 
@@ -131,16 +155,22 @@ pub struct Ranking {
 /// is not linear, so the entries do not add up to the score.
 #[derive(Clone, Debug)]
 pub struct Explanation {
+    /// Per-feature change in score, `[batch, user_dim]`.
     pub contributions: Tensor,
+    /// The eval-mode score of the title in each row, `[batch]`.
     pub score: Tensor,
 }
 
 /// Result of comparing an in-memory eval score with the loaded checkpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServingReport {
+    /// First score from the in-memory model.
     pub memory_score: f32,
+    /// First score from the reloaded checkpoint.
     pub served_score: f32,
+    /// Largest absolute difference over every score. Always 0 in a returned report.
     pub max_abs_diff: f32,
+    /// SHA-256 of the checkpoint weights.
     pub model_hash: String,
 }
 
@@ -169,6 +199,8 @@ pub struct RankerBuilder {
 }
 
 impl RankerBuilder {
+    /// Starts a ranker for `user_dim` features, an `embed_dim` embedding space, and
+    /// `catalog` titles. The default tower has one hidden layer of 32.
     pub fn new(user_dim: usize, embed_dim: usize, catalog: usize) -> Self {
         Self {
             user_dim,
@@ -184,11 +216,14 @@ impl RankerBuilder {
         }
     }
 
+    /// Hidden widths of the user tower, with exact GELU between layers. An empty
+    /// slice makes the tower one linear projection.
     pub fn hidden_layers(mut self, layers: &[usize]) -> Self {
         self.layers = layers.to_vec();
         self
     }
 
+    /// Dropout after each hidden GELU, in training mode only. `probability` is in `[0, 1)`.
     pub fn dropout(mut self, probability: f32) -> Self {
         self.dropout = probability;
         self
@@ -201,26 +236,33 @@ impl RankerBuilder {
         self
     }
 
+    /// Adds a learned vector per context id (`0..table`), such as a device or a
+    /// row on the home screen, to the user vector.
     pub fn context_embedding(mut self, table: usize) -> Self {
         self.context_table = table;
         self
     }
 
+    /// Reserves one extra title row. Ids outside `0..catalog` score with it
+    /// instead of failing the request.
     pub fn unknown_item_id(mut self) -> Self {
         self.unknown_items = true;
         self
     }
 
+    /// Reserves one extra user row. Ids outside `0..user_table` use it.
     pub fn unknown_user_id(mut self) -> Self {
         self.unknown_users = true;
         self
     }
 
+    /// Fixes the initial weights and the dropout masks.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
+    /// Checks the sizes and builds a trainable ranker in training mode.
     pub fn build(self) -> Result<Ranker, Error> {
         let config = RankerConfig {
             user_dim: self.user_dim,
@@ -335,22 +377,28 @@ impl Ranker {
             .build()
     }
 
+    /// Same as [`RankerBuilder::new`].
     pub fn builder(user_dim: usize, embed_dim: usize, catalog: usize) -> RankerBuilder {
         RankerBuilder::new(user_dim, embed_dim, catalog)
     }
 
+    /// The sizes this ranker was built or loaded with.
     pub fn config(&self) -> RankerConfig {
         self.config.clone()
     }
 
+    /// Turns dropout on.
     pub fn train(&self) {
         self.training.set(true);
     }
 
+    /// Turns dropout off, so every call on the same input gives the same score.
+    /// [`Ranker::load`] returns a ranker already in eval mode.
     pub fn eval(&self) {
         self.training.set(false);
     }
 
+    /// Whether dropout is on.
     pub fn is_training(&self) -> bool {
         self.training.get()
     }
@@ -411,6 +459,10 @@ impl Ranker {
         params
     }
 
+    /// Scores each row's slate: `users` is `[batch, user_dim]` and `candidates`
+    /// is `[batch, slate]` of title ids. Returns `[batch, slate]`.
+    ///
+    /// The same call is the training forward pass and the serving path.
     pub fn score(&self, users: &Tensor, candidates: &Tensor) -> Result<Tensor, Error> {
         self.score_candidates(users, candidates)
     }
@@ -425,6 +477,8 @@ impl Ranker {
         })
     }
 
+    /// Like [`Ranker::score`], with user and context ids for a model that has
+    /// those embeddings.
     pub fn score_query(&self, query: Query<'_>) -> Result<Tensor, Error> {
         let batch = check_users(query.users, self.config.user_dim)?;
         let slate = check_candidates(query.candidates, batch)?;
@@ -438,8 +492,8 @@ impl Ranker {
         let user = self.project(query.users, query.user_ids, query.context_ids)?;
         let user = user.reshape(&[batch, 1, self.config.embed_dim])?;
         let ids = self.resolve_items(query.candidates)?;
-        let items = self.items.forward(&ids)?.transpose()?;
-        self.project_scores(user.matmul(&items)?, batch, slate)
+        let items = self.items.forward(&ids)?;
+        self.project_scores(user.matmul_t(&items)?, batch, slate)
     }
 
     /// Scores one shared shelf for every row. Item vectors are encoded once.
@@ -447,6 +501,7 @@ impl Ranker {
         self.score_shared_with(users, candidate_ids, None, None)
     }
 
+    /// Like [`Ranker::score_shared`], with user and context ids.
     pub fn score_shared_with(
         &self,
         users: &Tensor,
@@ -466,8 +521,8 @@ impl Ranker {
         self.require_side(context_ids, batch, self.context_emb.is_some(), "context")?;
         let user = self.project(users, user_ids, context_ids)?;
         let ids = self.resolve_items(candidate_ids)?;
-        let items = self.items.forward(&ids)?.transpose()?;
-        self.project_scores(user.matmul(&items)?, batch, slate)
+        let items = self.items.forward(&ids)?;
+        self.project_scores(user.matmul_t(&items)?, batch, slate)
     }
 
     /// Highest-scoring titles inside the given slate.
@@ -488,6 +543,7 @@ impl Ranker {
         )
     }
 
+    /// The `k` best titles of each row's slate. A tie keeps the earlier column.
     pub fn rank_query(&self, query: Query<'_>, k: usize) -> Result<Ranking, Error> {
         let candidates = query.candidates;
         let scores = self.score_query(query)?;
@@ -512,12 +568,20 @@ impl Ranker {
         let user = self.project(users, None, None)?;
         let dim = self.config.embed_dim;
         let catalog = self.config.catalog;
-        // One transposed copy of the real rows; the unknown row is left out.
-        let table_t = self
-            .items
-            .weight
-            .read(|rows| crate::kernels::transpose(&rows[..catalog * dim], catalog, dim));
-        let scores = user.matmul(&Tensor::detached(table_t, vec![dim, catalog]))?;
+        // Score the real rows in place; the unknown row is left out.
+        let user_values = user.to_vec();
+        let mut scores = vec![0.0; batch * catalog];
+        self.items.weight.read(|rows| {
+            crate::kernels::gemm_nt(
+                &user_values,
+                &rows[..catalog * dim],
+                &mut scores,
+                batch,
+                dim,
+                catalog,
+            )
+        });
+        let scores = Tensor::detached(scores, vec![batch, catalog]);
         let mut ids = Vec::with_capacity(batch * catalog);
         for _ in 0..batch {
             for id in 0..catalog {
@@ -558,6 +622,7 @@ impl Ranker {
         Ok(self.explain(users, item_ids)?.contributions)
     }
 
+    /// Like [`Ranker::explain`], with user and context ids.
     pub fn explain_with(
         &self,
         users: &Tensor,
@@ -614,6 +679,7 @@ impl Ranker {
         self.bpr_loss_with(users, positive, negative, None, None)
     }
 
+    /// Like [`Ranker::bpr_loss`], with user and context ids.
     pub fn bpr_loss_with(
         &self,
         users: &Tensor,
@@ -631,10 +697,12 @@ impl Ranker {
         pos.bpr(&neg)
     }
 
+    /// [`ndcg_at_k`](crate::ndcg_at_k) on `[batch, slate]` tensors.
     pub fn ndcg_at_k(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
         metric_call(scores, relevance, k, metrics::ndcg_at_k)
     }
 
+    /// [`mean_average_precision`](crate::mean_average_precision) on `[batch, slate]` tensors.
     pub fn mean_average_precision(
         &self,
         scores: &Tensor,
@@ -644,10 +712,12 @@ impl Ranker {
         metric_call(scores, relevance, k, metrics::mean_average_precision)
     }
 
+    /// [`mrr`](crate::mrr) on `[batch, slate]` tensors.
     pub fn mrr(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
         metric_call(scores, relevance, k, metrics::mrr)
     }
 
+    /// [`precision_at_k`](crate::precision_at_k) on `[batch, slate]` tensors.
     pub fn precision_at_k(
         &self,
         scores: &Tensor,
@@ -657,6 +727,7 @@ impl Ranker {
         metric_call(scores, relevance, k, metrics::precision_at_k)
     }
 
+    /// [`recall_at_k`](crate::recall_at_k) on `[batch, slate]` tensors.
     pub fn recall_at_k(&self, scores: &Tensor, relevance: &Tensor, k: usize) -> Result<f32, Error> {
         metric_call(scores, relevance, k, metrics::recall_at_k)
     }
@@ -666,6 +737,7 @@ impl Ranker {
         Ok(hex(&sha256(&self.tensor_section()?)))
     }
 
+    /// The card a checkpoint of this model would carry.
     pub fn metadata(&self) -> Result<ModelCard, Error> {
         Ok(ModelCard {
             format: self.file_format,
@@ -701,6 +773,7 @@ impl Ranker {
         self.verify_serving_equivalence_with(users, candidates, None, None)
     }
 
+    /// Like [`Ranker::verify_serving_equivalence`], with user and context ids.
     pub fn verify_serving_equivalence_with(
         &self,
         users: &Tensor,
@@ -885,7 +958,7 @@ impl Ranker {
 
     fn project_scores(&self, scores: Tensor, batch: usize, slate: usize) -> Result<Tensor, Error> {
         let scores = scores.reshape(&[batch, slate])?;
-        if scores.to_vec().iter().any(|value| !value.is_finite()) {
+        if !scores.read(|values| values.iter().all(|value| value.is_finite())) {
             return Err(Error::new("ranker scores must be finite"));
         }
         Ok(scores)

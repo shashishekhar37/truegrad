@@ -1,11 +1,13 @@
 use crate::kernels;
 use crate::layout::{as_index, broadcast_shapes, expand, numel, reduce_to};
+use crate::tape::History;
 use crate::tensor::Tensor;
 use crate::Error;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 
 impl Tensor {
+    /// Elementwise sum with NumPy broadcasting, like `torch.add`.
     pub fn add(&self, other: &Tensor) -> Result<Tensor, Error> {
         let shape = broadcast_shapes(self.shape(), other.shape())?;
         let left = self.values();
@@ -36,6 +38,7 @@ impl Tensor {
         )
     }
 
+    /// Elementwise product with NumPy broadcasting, like `torch.mul`.
     pub fn mul(&self, other: &Tensor) -> Result<Tensor, Error> {
         let shape = broadcast_shapes(self.shape(), other.shape())?;
         let left = self.values();
@@ -70,6 +73,7 @@ impl Tensor {
         )
     }
 
+    /// `max(x, 0)`. The gradient at 0 is 0, as in PyTorch.
     pub fn relu(&self) -> Result<Tensor, Error> {
         let input = self.values();
         let values: Vec<f32> = input
@@ -214,6 +218,121 @@ impl Tensor {
         )
     }
 
+    /// `self @ other^T` without building the transpose: `[..., m, k]` with a
+    /// shared `[n, k]`, or `[b, m, k]` with `[b, n, k]`. This is how a linear
+    /// layer applies its `[out, in]` weight and how a user vector meets title
+    /// rows. Values and gradients are bit-identical to
+    /// `self.matmul(&other.transpose()?)`.
+    pub(crate) fn matmul_t(&self, other: &Tensor) -> Result<Tensor, Error> {
+        let rank = other.shape().len();
+        if rank < 2 {
+            return Err(Error::new(format!(
+                "matmul_t expects rank >= 2, found {:?}",
+                other.shape()
+            )));
+        }
+        let mut swapped = other.shape().to_vec();
+        swapped.swap(rank - 2, rank - 1);
+        let spec = matmul_spec(self.shape(), &swapped)?;
+        let (rows, contract, cols) = (spec.rows, spec.contract, spec.cols);
+        let left_h = self.history();
+        let right_h = other.history();
+        let left = self.values();
+        let (values, right_saved) = other.read(|right| {
+            let mut out = vec![0.0; spec.batch * rows * cols];
+            if spec.right_batched {
+                for bat in 0..spec.batch {
+                    kernels::gemm_nt(
+                        &left[bat * rows * contract..(bat + 1) * rows * contract],
+                        &right[bat * cols * contract..(bat + 1) * cols * contract],
+                        &mut out[bat * rows * cols..(bat + 1) * rows * cols],
+                        rows,
+                        contract,
+                        cols,
+                    );
+                }
+            } else {
+                kernels::gemm_nt(&left, right, &mut out, spec.batch * rows, contract, cols);
+            }
+            let saved = if left_h.is_some() {
+                right.to_vec()
+            } else {
+                Vec::new()
+            };
+            (out, saved)
+        });
+        let left_saved = if right_h.is_some() { left } else { Vec::new() };
+        let right_batched = spec.right_batched;
+        let batch = spec.batch;
+        let right_len = other.numel();
+        binary(
+            self,
+            other,
+            values,
+            spec.out_shape,
+            move |grad, _out, _ls, _rs| {
+                if let Some(history) = &left_h {
+                    // d(left) = grad @ right, with right as stored: [n, k].
+                    let mut next = vec![0.0; batch * rows * contract];
+                    if right_batched {
+                        for bat in 0..batch {
+                            kernels::gemm_nn(
+                                &grad[bat * rows * cols..(bat + 1) * rows * cols],
+                                &right_saved[bat * cols * contract..(bat + 1) * cols * contract],
+                                &mut next[bat * rows * contract..(bat + 1) * rows * contract],
+                                rows,
+                                cols,
+                                contract,
+                            );
+                        }
+                    } else {
+                        kernels::gemm_nn(
+                            grad,
+                            &right_saved,
+                            &mut next,
+                            batch * rows,
+                            cols,
+                            contract,
+                        );
+                    }
+                    history.acc(&next);
+                }
+                if let Some(history) = &right_h {
+                    // d(right) = grad^T @ left per batch, summed in batch order
+                    // when the right side is shared.
+                    let mut next = vec![0.0; right_len];
+                    let mut part = vec![0.0; cols * contract];
+                    for bat in 0..batch {
+                        let grad_t = kernels::transpose(
+                            &grad[bat * rows * cols..(bat + 1) * rows * cols],
+                            rows,
+                            cols,
+                        );
+                        kernels::gemm_nn(
+                            &grad_t,
+                            &left_saved[bat * rows * contract..(bat + 1) * rows * contract],
+                            &mut part,
+                            cols,
+                            rows,
+                            contract,
+                        );
+                        let base = if right_batched {
+                            bat * cols * contract
+                        } else {
+                            0
+                        };
+                        for (slot, value) in
+                            next[base..base + cols * contract].iter_mut().zip(&part)
+                        {
+                            *slot += *value;
+                        }
+                    }
+                    history.acc(&next);
+                }
+            },
+        )
+    }
+
     /// Swaps the last two dimensions and returns a contiguous tensor.
     pub fn transpose(&self) -> Result<Tensor, Error> {
         if self.shape().len() < 2 {
@@ -234,6 +353,8 @@ impl Tensor {
         })
     }
 
+    /// The same values in row-major order with a new shape. The result shares
+    /// storage with `self`, like a PyTorch view; nothing is copied.
     pub fn reshape(&self, shape: &[usize]) -> Result<Tensor, Error> {
         if numel(shape) != self.numel() {
             return Err(Error::new(format!(
@@ -242,14 +363,14 @@ impl Tensor {
                 self.numel()
             )));
         }
-        let values = self.values();
-        let history = self.history();
-        let shape = shape.to_vec();
-        unary(self, values, &shape, move |grad| {
-            if let Some(history) = &history {
-                history.acc(grad);
-            }
-        })
+        let history = self.history().map(|parent| {
+            let upstream = std::sync::Arc::clone(&parent);
+            History::op(
+                vec![parent],
+                Box::new(move |grad: &[f32]| upstream.acc(grad)),
+            )
+        });
+        Ok(self.view(shape.to_vec(), history))
     }
 
     /// Layer norm over the last dimension. `weight` and `bias` have that length.
@@ -727,7 +848,11 @@ fn gemm(
     let mut out = vec![0.0; batch * rows * cols];
     if right_batched || batch == 1 {
         for bat in 0..batch {
-            let b0 = if right_batched { bat * contract * cols } else { 0 };
+            let b0 = if right_batched {
+                bat * contract * cols
+            } else {
+                0
+            };
             kernels::gemm_nn(
                 &left[bat * rows * contract..(bat + 1) * rows * contract],
                 &right[b0..b0 + contract * cols],
@@ -789,7 +914,11 @@ fn gemm_right_grad(
     let mut out = vec![0.0; right_batch * contract * cols];
     let mut part = vec![0.0; contract * cols];
     for bat in 0..batch {
-        let b0 = if right_batched { bat * contract * cols } else { 0 };
+        let b0 = if right_batched {
+            bat * contract * cols
+        } else {
+            0
+        };
         let left_t = kernels::transpose(
             &left[bat * rows * contract..(bat + 1) * rows * contract],
             rows,
