@@ -5,7 +5,7 @@ All notable changes to this crate. The format follows
 follows [Semantic Versioning](https://semver.org/) as Cargo applies it to
 `0.x` releases: a change to the minor number may break the API.
 
-## [Unreleased]
+## [0.5.1] - 2026-12-06
 
 ### Performance
 
@@ -122,6 +122,7 @@ Measured on one core of an Apple M5 Pro with `compare/run.sh`, 0.4.0 and
   ReLU, GELU, softmax, layer norm, embedding, MSE, and cross-entropy, checked
   against PyTorch.
 
+[0.5.1]: https://github.com/shashishekhar37/truegrad/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/shashishekhar37/truegrad/compare/84d0711...v0.5.0
 [0.4.0]: https://github.com/shashishekhar37/truegrad/commit/84d0711
 [0.3.0]: https://github.com/shashishekhar37/truegrad/commit/425839c
