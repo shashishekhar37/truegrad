@@ -682,14 +682,14 @@ impl Tensor {
 fn softplus_neg(x: f32) -> (f32, f32) {
     // log(1 + exp(-x)), and its derivative -1 / (1 + exp(x)).
     let value = if x >= 0.0 {
-        (-x).exp().ln_1p()
+        libm::log1pf(libm::expf(-x))
     } else {
-        -x + x.exp().ln_1p()
+        -x + libm::log1pf(libm::expf(x))
     };
     let grad = if x >= 80.0 {
         0.0
     } else {
-        -1.0 / (1.0 + x.exp())
+        -1.0 / (1.0 + libm::expf(x))
     };
     (value, grad)
 }
@@ -755,7 +755,8 @@ fn gelu(x: f32) -> f32 {
 
 fn gelu_prime(x: f32) -> f32 {
     let z = x * std::f32::consts::FRAC_1_SQRT_2;
-    let d_erf = std::f32::consts::FRAC_2_SQRT_PI * (-z * z).exp() * std::f32::consts::FRAC_1_SQRT_2;
+    let d_erf =
+        std::f32::consts::FRAC_2_SQRT_PI * libm::expf(-z * z) * std::f32::consts::FRAC_1_SQRT_2;
     0.5 * (1.0 + libm::erff(z)) + 0.5 * x * d_erf
 }
 
@@ -770,7 +771,7 @@ fn softmax_rows(values: &[f32], width: usize) -> Vec<f32> {
         }
         let mut sum = 0.0;
         for col in 0..width {
-            let exp = (values[start + col] - max).exp();
+            let exp = libm::expf(values[start + col] - max);
             out[start + col] = exp;
             sum += exp;
         }
@@ -1008,12 +1009,12 @@ fn cross_entropy_forward(
         }
         let mut sum = 0.0;
         for col in 0..classes {
-            sum += (logits[start + col] - max).exp();
+            sum += libm::expf(logits[start + col] - max);
         }
         let target = targets[row];
-        loss -= logits[start + target] - max - sum.ln();
+        loss -= logits[start + target] - max - libm::logf(sum);
         for col in 0..classes {
-            grad[start + col] = (logits[start + col] - max).exp() / sum;
+            grad[start + col] = libm::expf(logits[start + col] - max) / sum;
         }
         grad[start + target] -= 1.0;
     }

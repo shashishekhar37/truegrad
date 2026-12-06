@@ -149,7 +149,7 @@ fn discounted_gain(order: &[usize], relevance: &[f32], cutoff: usize) -> f32 {
     let mut gain = 0.0;
     for (rank, index) in order.iter().take(cutoff).enumerate() {
         let rel = relevance[*index];
-        gain += (2.0f32.powf(rel) - 1.0) / ((rank + 2) as f32).log2();
+        gain += (libm::powf(2.0, rel) - 1.0) / libm::log2f((rank + 2) as f32);
     }
     gain
 }

@@ -60,7 +60,7 @@ Rust 1.83 or newer. The only dependency is `libm`.
 | --- | --- |
 | Every op's forward value and gradient match PyTorch 2.15 within `2e-5`. | `tests/pytorch.rs` reads `tests/fixtures/pytorch.txt`, which `scripts/pytorch_fixtures.py` writes from PyTorch. CI reruns the script against PyTorch and fails if a number moved. |
 | Gradients are right even where PyTorch is not consulted. | `tests/gradcheck.rs`: central finite differences. |
-| A score is the same f32 bits on every call, every thread, and every release. | `tests/compat.rs` loads a checkpoint written by 0.4.0 and requires 0.4.0's exact scores; re-running 0.4.0's training steps must give the same weight hash. `tests/threads.rs` scores one shared model from 8 threads. |
+| A score is the same f32 bits on every call, thread, release, and OS. | `tests/compat.rs` loads a checkpoint written by 0.4.0 and requires 0.4.0's exact scores, and pins the weight hash of a training run, which CI checks on Linux, macOS, and Windows. `tests/threads.rs` scores one shared model from 8 threads. |
 | A damaged checkpoint is an error, never a model and never a panic. | `tests/corruption.rs` truncates a checkpoint at every length and flips every byte. |
 | NaN and infinity never get in. | `Tensor::from_vec` refuses them; `AdamW::step` checks every gradient before writing any weight; scores are checked before they are returned. |
 
@@ -131,7 +131,7 @@ tensor name and shape, and that hash. The card from
 `cargo run --release --example home_shelf`:
 
 ```json
-{"format":2,"version":"0.5.0","embedding_dim":8,"features":8,"catalog":24,"hidden":[24,12],"dropout":0.1,"user_table":0,"context_table":4,"unknown_items":false,"unknown_users":false,"trained_steps":40,"trained_at":"2026-12-06T03:48:49Z","model_hash":"7a186dfa9b0f879bba06436671a75f71b39d5b2d224b6cc7804f98af773eba13"}
+{"format":2,"version":"0.5.0","embedding_dim":8,"features":8,"catalog":24,"hidden":[24,12],"dropout":0.1,"user_table":0,"context_table":4,"unknown_items":false,"unknown_users":false,"trained_steps":40,"trained_at":"2026-12-06T03:53:09Z","model_hash":"42dd7ed2679efff227bc9a6530285ea5fb004cb5a07190f9c66975176abdb9e7"}
 ```
 
 New files are `TGR2`. `TGR1` files from 0.2 still load. `save` writes a

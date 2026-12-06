@@ -1,9 +1,9 @@
 //! A checkpoint written by truegrad 0.4.0 must score the same in this
-//! release, bit for bit, and the same training steps must produce the same
-//! weights. A faster kernel is not allowed to move a score.
+//! release, bit for bit, and training must write the same weights on every
+//! platform. A faster kernel is not allowed to move a score.
 //!
-//! `tests/fixtures/v0_4.tgr` and `v0_4.scores` were written by the published
-//! 0.4.0 crate running `train` below.
+//! `tests/fixtures/v0_4.tgr`, `v0_4.users`, and `v0_4.scores` were written by
+//! the published 0.4.0 crate running `train` below on macOS.
 
 use truegrad::{AdamW, Query, Ranker, Tensor};
 
@@ -13,6 +13,10 @@ const SLATE: usize = 7;
 const CATALOG: usize = 20;
 /// `model_hash` of the fixture, as 0.4.0 printed it.
 const HASH_V0_4: &str = "42f0a88f33a26aba661a2727bc73bc09129a7d2b41cd598c8e7e804331dd7f69";
+/// `model_hash` after `train` from 0.5 on. 0.4 took `exp`, `ln`, and `cos`
+/// from the platform's math library, so its training bits depended on the
+/// OS; since 0.5 they come from `libm` and this hash is the same everywhere.
+const HASH_TRAINED: &str = "cba249df957f146dbcb63a7f6434881bd458457ab915a6544307af371a9b9e55";
 
 struct Inputs {
     users: Tensor,
@@ -20,6 +24,17 @@ struct Inputs {
     user_ids: Tensor,
     context_ids: Tensor,
     played: Tensor,
+}
+
+/// The exact users tensor 0.4.0 scored, so the serving check does not depend
+/// on `Tensor::randn`.
+fn fixture_users() -> Tensor {
+    let values = include_str!("fixtures/v0_4.users")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| f32::from_bits(u32::from_str_radix(line, 16).unwrap()))
+        .collect();
+    Tensor::from_vec(values, &[BATCH, FEATURES]).unwrap()
 }
 
 fn inputs() -> Inputs {
@@ -99,16 +114,19 @@ fn a_0_4_checkpoint_scores_bit_for_bit() {
     let card = Ranker::validate_checkpoint(fixture_path()).unwrap();
     assert_eq!(card.model_hash, HASH_V0_4);
     let ranker = Ranker::load(fixture_path()).unwrap();
-    let inputs = inputs();
+    let inputs = Inputs {
+        users: fixture_users(),
+        ..inputs()
+    };
     let scores = ranker.score_query(query(&inputs)).unwrap();
     assert_eq!(scores.shape(), [BATCH, SLATE]);
     assert_eq!(bits(&scores), fixture_scores());
 }
 
 #[test]
-fn the_same_training_steps_give_the_same_weights() {
+fn training_writes_the_same_weights_on_every_platform() {
     let ranker = train(&inputs());
-    assert_eq!(ranker.model_hash().unwrap(), HASH_V0_4);
+    assert_eq!(ranker.model_hash().unwrap(), HASH_TRAINED);
 }
 
 #[test]

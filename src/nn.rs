@@ -147,8 +147,8 @@ impl AdamW {
     /// is written, so a bad batch cannot leave a half-applied step.
     pub fn step(&mut self) -> Result<(), Error> {
         let next_step = self.step + 1;
-        let bias1 = 1.0 - self.beta1.powi(next_step);
-        let bias2 = 1.0 - self.beta2.powi(next_step);
+        let bias1 = 1.0 - powi(self.beta1, next_step);
+        let bias2 = 1.0 - powi(self.beta2, next_step);
         let step_size = self.lr / bias1;
         let bias2_sqrt = bias2.sqrt();
         let mut planned = Vec::with_capacity(self.params.len());
@@ -226,5 +226,28 @@ mod tests {
         let err = opt.step().unwrap_err();
         assert!(err.to_string().contains("non-finite"), "{err}");
         assert_eq!(weight.to_vec(), before);
+    }
+}
+
+/// `base^exp` by binary exponentiation, the algorithm of compiler-rt's
+/// `__powisf2`, written out so the result cannot depend on the target.
+fn powi(mut base: f32, exp: i32) -> f32 {
+    let negative = exp < 0;
+    let mut bits = exp.unsigned_abs();
+    let mut result = 1.0f32;
+    loop {
+        if bits & 1 == 1 {
+            result *= base;
+        }
+        bits >>= 1;
+        if bits == 0 {
+            break;
+        }
+        base *= base;
+    }
+    if negative {
+        1.0 / result
+    } else {
+        result
     }
 }

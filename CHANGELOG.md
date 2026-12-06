@@ -9,9 +9,17 @@ follows [Semantic Versioning](https://semver.org/) as Cargo applies it to
 
 ### Scores and checkpoints
 
-No score changes. A `TGR2` or `TGR1` checkpoint written by 0.4 loads and
-scores with the same f32 bits, and the same training steps write the same
-weights (`tests/compat.rs` holds 0.5 to a fixture written by 0.4.0).
+No serving change: a `TGR2` or `TGR1` checkpoint written by 0.4 loads and
+scores with the same f32 bits (`tests/compat.rs` holds 0.5 to a fixture
+written by 0.4.0).
+
+Training is now bit-identical across operating systems. 0.4 took `exp`,
+`ln`, `cos`, and `powf` from the platform's math library, so the same seed
+and data gave slightly different weights on Linux, macOS, and Windows. 0.5
+takes them from `libm`, which the crate already used for GELU. As a result,
+`Tensor::randn` initial weights and trained weights can differ from 0.4 in
+the last bits on a given machine, and are the same on every machine from now
+on. CI pins a training run's weight hash on all four platforms.
 
 ### Performance
 
