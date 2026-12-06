@@ -1,3 +1,4 @@
+use crate::kernels;
 use crate::layout::{as_index, broadcast_shapes, expand, numel, reduce_to};
 use crate::tensor::Tensor;
 use crate::Error;
@@ -153,23 +154,31 @@ impl Tensor {
     /// `[..., k] @ [k, n]` (the weight is shared across the leading dims).
     pub fn matmul(&self, other: &Tensor) -> Result<Tensor, Error> {
         let spec = matmul_spec(self.shape(), other.shape())?;
-        let left = self.values();
-        let right = other.values();
-        let values = gemm(
-            &left,
-            &right,
-            spec.batch,
-            spec.rows,
-            spec.contract,
-            spec.cols,
-            spec.right_batched,
-        );
-        let out_shape = spec.out_shape.clone();
-        let left_saved = left;
-        let right_saved = right;
-        let spec_back = spec;
         let left_h = self.history();
         let right_h = other.history();
+        // Copy the left side; borrow the right, which is usually a weight
+        // shared by every request. Keep a copy only when backward needs it.
+        let left = self.values();
+        let (values, right_saved) = other.read(|right| {
+            let values = gemm(
+                &left,
+                right,
+                spec.batch,
+                spec.rows,
+                spec.contract,
+                spec.cols,
+                spec.right_batched,
+            );
+            let saved = if left_h.is_some() {
+                right.to_vec()
+            } else {
+                Vec::new()
+            };
+            (values, saved)
+        });
+        let left_saved = if right_h.is_some() { left } else { Vec::new() };
+        let out_shape = spec.out_shape.clone();
+        let spec_back = spec;
         binary(
             self,
             other,
@@ -322,14 +331,17 @@ impl Tensor {
         let table = weight.shape()[0];
         let dim = weight.shape()[1];
         let index_values = ids.values();
-        let mut gathered = Vec::with_capacity(index_values.len() * dim);
-        let mut indexes = Vec::with_capacity(index_values.len());
-        let rows = weight.values();
-        for value in &index_values {
-            let index = as_index(*value, table, "embedding")?;
-            indexes.push(index);
-            gathered.extend_from_slice(&rows[index * dim..(index + 1) * dim]);
-        }
+        let indexes = index_values
+            .iter()
+            .map(|value| as_index(*value, table, "embedding"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let gathered = weight.read(|rows| {
+            let mut gathered = Vec::with_capacity(indexes.len() * dim);
+            for index in &indexes {
+                gathered.extend_from_slice(&rows[index * dim..(index + 1) * dim]);
+            }
+            gathered
+        });
         let mut out_shape = ids.shape().to_vec();
         out_shape.push(dim);
         if ids.history().is_some() {
@@ -702,6 +714,7 @@ fn matmul_spec(left: &[usize], right: &[usize]) -> Result<MatmulSpec, Error> {
     )))
 }
 
+/// Batched `left @ right`, where `right` is shared when it is not batched.
 fn gemm(
     left: &[f32],
     right: &[f32],
@@ -712,27 +725,26 @@ fn gemm(
     right_batched: bool,
 ) -> Vec<f32> {
     let mut out = vec![0.0; batch * rows * cols];
-    for bat in 0..batch {
-        let a0 = bat * rows * contract;
-        let b0 = if right_batched {
-            bat * contract * cols
-        } else {
-            0
-        };
-        let c0 = bat * rows * cols;
-        for i in 0..rows {
-            for j in 0..cols {
-                let mut sum = 0.0;
-                for k in 0..contract {
-                    sum += left[a0 + i * contract + k] * right[b0 + k * cols + j];
-                }
-                out[c0 + i * cols + j] = sum;
-            }
+    if right_batched || batch == 1 {
+        for bat in 0..batch {
+            let b0 = if right_batched { bat * contract * cols } else { 0 };
+            kernels::gemm_nn(
+                &left[bat * rows * contract..(bat + 1) * rows * contract],
+                &right[b0..b0 + contract * cols],
+                &mut out[bat * rows * cols..(bat + 1) * rows * cols],
+                rows,
+                contract,
+                cols,
+            );
         }
+    } else {
+        // A shared weight: the leading dims are just more rows.
+        kernels::gemm_nn(left, right, &mut out, batch * rows, contract, cols);
     }
     out
 }
 
+/// `grad @ right^T`, per batch.
 fn gemm_left_grad(
     grad: &[f32],
     right: &[f32],
@@ -743,27 +755,27 @@ fn gemm_left_grad(
     right_batched: bool,
 ) -> Vec<f32> {
     let mut out = vec![0.0; batch * rows * contract];
+    if !right_batched {
+        let right_t = kernels::transpose(right, contract, cols);
+        kernels::gemm_nn(grad, &right_t, &mut out, batch * rows, cols, contract);
+        return out;
+    }
     for bat in 0..batch {
-        let b0 = if right_batched {
-            bat * contract * cols
-        } else {
-            0
-        };
-        let c0 = bat * rows * cols;
-        let a0 = bat * rows * contract;
-        for i in 0..rows {
-            for k in 0..contract {
-                let mut sum = 0.0;
-                for j in 0..cols {
-                    sum += grad[c0 + i * cols + j] * right[b0 + k * cols + j];
-                }
-                out[a0 + i * contract + k] = sum;
-            }
-        }
+        let b0 = bat * contract * cols;
+        let right_t = kernels::transpose(&right[b0..b0 + contract * cols], contract, cols);
+        kernels::gemm_nn(
+            &grad[bat * rows * cols..(bat + 1) * rows * cols],
+            &right_t,
+            &mut out[bat * rows * contract..(bat + 1) * rows * contract],
+            rows,
+            cols,
+            contract,
+        );
     }
     out
 }
 
+/// `left^T @ grad`, summed over the batch when `right` is shared.
 fn gemm_right_grad(
     left: &[f32],
     grad: &[f32],
@@ -775,22 +787,24 @@ fn gemm_right_grad(
 ) -> Vec<f32> {
     let right_batch = if right_batched { batch } else { 1 };
     let mut out = vec![0.0; right_batch * contract * cols];
+    let mut part = vec![0.0; contract * cols];
     for bat in 0..batch {
-        let b0 = if right_batched {
-            bat * contract * cols
-        } else {
-            0
-        };
-        let a0 = bat * rows * contract;
-        let c0 = bat * rows * cols;
-        for k in 0..contract {
-            for j in 0..cols {
-                let mut sum = 0.0;
-                for i in 0..rows {
-                    sum += left[a0 + i * contract + k] * grad[c0 + i * cols + j];
-                }
-                out[b0 + k * cols + j] += sum;
-            }
+        let b0 = if right_batched { bat * contract * cols } else { 0 };
+        let left_t = kernels::transpose(
+            &left[bat * rows * contract..(bat + 1) * rows * contract],
+            rows,
+            contract,
+        );
+        kernels::gemm_nn(
+            &left_t,
+            &grad[bat * rows * cols..(bat + 1) * rows * cols],
+            &mut part,
+            contract,
+            rows,
+            cols,
+        );
+        for (slot, value) in out[b0..b0 + contract * cols].iter_mut().zip(&part) {
+            *slot += *value;
         }
     }
     out
@@ -800,14 +814,11 @@ fn transpose_last(values: &[f32], shape: &[usize]) -> (Vec<f32>, Vec<usize>) {
     let rank = shape.len();
     let rows = shape[rank - 2];
     let cols = shape[rank - 1];
-    let batch = numel(shape) / (rows * cols);
-    let mut out = vec![0.0; values.len()];
+    let batch = numel(&shape[..rank - 2]);
+    let mut out = Vec::with_capacity(values.len());
     for bat in 0..batch {
-        for i in 0..rows {
-            for j in 0..cols {
-                out[bat * cols * rows + j * rows + i] = values[bat * rows * cols + i * cols + j];
-            }
-        }
+        let block = &values[bat * rows * cols..(bat + 1) * rows * cols];
+        out.extend_from_slice(&kernels::transpose(block, rows, cols));
     }
     let mut new_shape = shape.to_vec();
     new_shape[rank - 2] = cols;

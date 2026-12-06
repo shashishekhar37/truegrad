@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use crate::layout::numel;
 use crate::tape::{Backward, History};
@@ -29,7 +29,7 @@ fn checked_numel(shape: &[usize]) -> Result<usize, Error> {
 /// loss. The leaf gradient is [`Tensor::grad`].
 #[derive(Clone)]
 pub struct Tensor {
-    data: Arc<Mutex<Vec<f32>>>,
+    data: Arc<RwLock<Vec<f32>>>,
     shape: Vec<usize>,
     history: Option<Arc<History>>,
 }
@@ -93,7 +93,7 @@ impl Tensor {
     }
 
     pub fn to_vec(&self) -> Vec<f32> {
-        self.data.lock().expect("tensor lock").clone()
+        self.read(<[f32]>::to_vec)
     }
 
     pub fn item(&self) -> Result<f32, Error> {
@@ -150,7 +150,7 @@ impl Tensor {
         history: Option<Arc<History>>,
     ) -> Self {
         Self {
-            data: Arc::new(Mutex::new(values)),
+            data: Arc::new(RwLock::new(values)),
             shape,
             history,
         }
@@ -176,12 +176,18 @@ impl Tensor {
         self.to_vec()
     }
 
+    /// Borrows the values without copying them. Do not call `read` on another
+    /// tensor inside `f`: the two may share storage.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&[f32]) -> R) -> R {
+        f(&self.data.read().expect("tensor lock"))
+    }
+
     pub(crate) fn history(&self) -> Option<Arc<History>> {
         self.history.clone()
     }
 
     pub(crate) fn replace_values(&self, values: Vec<f32>) {
-        *self.data.lock().expect("tensor lock") = values;
+        *self.data.write().expect("tensor lock") = values;
     }
 
     pub(crate) fn parents(inputs: &[&Self]) -> Vec<Arc<History>> {

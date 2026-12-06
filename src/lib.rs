@@ -8,6 +8,7 @@
 //! [`Ranker::load`] reads that file and [`Ranker::score`] ranks a shelf.
 
 mod error;
+mod kernels;
 mod layout;
 mod metrics;
 mod nn;

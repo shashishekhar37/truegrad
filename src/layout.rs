@@ -54,53 +54,85 @@ pub(crate) fn broadcast_strides(shape: &[usize], out_shape: &[usize]) -> Vec<usi
     mapped
 }
 
-pub(crate) fn offset_at(index: usize, out_shape: &[usize], mapped: &[usize]) -> usize {
-    if out_shape.is_empty() {
-        return 0;
+/// Calls `row(out_start, src_base, src_stride)` once per run of the last
+/// output dimension, in increasing output order. `src_base` is the offset of
+/// the run's first element in the source; `src_stride` is 0 on a broadcast axis.
+fn for_each_row(out_shape: &[usize], mapped: &[usize], mut row: impl FnMut(usize, usize, usize)) {
+    let total = numel(out_shape);
+    if total == 0 {
+        return;
     }
-    let strides = contiguous_strides(out_shape);
-    let mut rest = index;
-    let mut offset = 0usize;
-    for dim in 0..out_shape.len() {
-        let coord = rest / strides[dim];
-        rest %= strides[dim];
-        offset += coord * mapped[dim];
+    let rank = out_shape.len();
+    if rank == 0 {
+        row(0, 0, 0);
+        return;
     }
-    offset
+    let inner = out_shape[rank - 1];
+    let inner_stride = mapped[rank - 1];
+    let mut coord = vec![0usize; rank - 1];
+    let mut base = 0usize;
+    let mut out_start = 0usize;
+    loop {
+        row(out_start, base, inner_stride);
+        out_start += inner;
+        let mut dim = rank - 1;
+        loop {
+            if dim == 0 {
+                return;
+            }
+            dim -= 1;
+            coord[dim] += 1;
+            base += mapped[dim];
+            if coord[dim] < out_shape[dim] {
+                break;
+            }
+            base -= mapped[dim] * coord[dim];
+            coord[dim] = 0;
+        }
+    }
 }
 
 pub(crate) fn expand(data: &[f32], shape: &[usize], out_shape: &[usize]) -> Vec<f32> {
-    let mapped = broadcast_strides(shape, out_shape);
-    let mut out = vec![0.0; numel(out_shape)];
-    for index in 0..out.len() {
-        out[index] = data[offset_at(index, out_shape, &mapped)];
+    if shape == out_shape {
+        return data.to_vec();
     }
+    let mapped = broadcast_strides(shape, out_shape);
+    let inner = out_shape.last().copied().unwrap_or(1);
+    let mut out = Vec::with_capacity(numel(out_shape));
+    for_each_row(out_shape, &mapped, |_, base, stride| match stride {
+        0 => out.extend(std::iter::repeat_n(data[base], inner)),
+        1 => out.extend_from_slice(&data[base..base + inner]),
+        _ => out.extend((0..inner).map(|col| data[base + col * stride])),
+    });
     out
 }
 
 /// Sum `grad` (shaped `from`) down to `to`, which is `from` with broadcast axes removed.
-#[allow(clippy::needless_range_loop)]
+///
+/// Elements are added in increasing index order of `grad`.
 pub(crate) fn reduce_to(grad: &[f32], from: &[usize], to: &[usize]) -> Vec<f32> {
+    if from == to {
+        return grad.to_vec();
+    }
     let mut out = vec![0.0; numel(to)];
-    let to_strides = contiguous_strides(to);
-    let pad = from.len() - to.len();
-    let from_strides = contiguous_strides(from);
-    for index in 0..grad.len() {
-        let mut rest = index;
-        let mut offset = 0usize;
-        for dim in 0..from.len() {
-            let coord = rest / from_strides[dim];
-            rest %= from_strides[dim];
-            if dim < pad {
-                continue;
+    let mapped = broadcast_strides(to, from);
+    let inner = from.last().copied().unwrap_or(1);
+    for_each_row(from, &mapped, |start, base, stride| {
+        let run = &grad[start..start + inner];
+        match stride {
+            0 => {
+                let slot = &mut out[base];
+                for value in run {
+                    *slot += *value;
+                }
             }
-            let dst = dim - pad;
-            if to[dst] != 1 {
-                offset += coord * to_strides[dst];
+            _ => {
+                for (col, value) in run.iter().enumerate() {
+                    out[base + col * stride] += *value;
+                }
             }
         }
-        out[offset] += grad[index];
-    }
+    });
     out
 }
 

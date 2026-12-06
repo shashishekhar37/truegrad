@@ -512,9 +512,12 @@ impl Ranker {
         let user = self.project(users, None, None)?;
         let dim = self.config.embed_dim;
         let catalog = self.config.catalog;
-        let weights = self.items.weight.to_vec();
-        let table = Tensor::from_vec(weights[..catalog * dim].to_vec(), &[catalog, dim])?;
-        let scores = user.matmul(&table.transpose()?)?;
+        // One transposed copy of the real rows; the unknown row is left out.
+        let table_t = self
+            .items
+            .weight
+            .read(|rows| crate::kernels::transpose(&rows[..catalog * dim], catalog, dim));
+        let scores = user.matmul(&Tensor::detached(table_t, vec![dim, catalog]))?;
         let mut ids = Vec::with_capacity(batch * catalog);
         for _ in 0..batch {
             for id in 0..catalog {
@@ -974,13 +977,21 @@ fn finish_top_k(scores: &Tensor, ids: &Tensor, k: usize) -> Result<Ranking, Erro
     let mut out_scores = Vec::with_capacity(batch * k);
     for row in 0..batch {
         let start = row * slate;
+        // Higher score first; on a tie, the earlier column. This is a total
+        // order, so selecting then sorting the top k gives the same list as
+        // sorting the whole slate.
+        let higher = |left: &usize, right: &usize| {
+            score_values[start + *right]
+                .total_cmp(&score_values[start + *left])
+                .then(left.cmp(right))
+        };
         let mut order: Vec<usize> = (0..slate).collect();
-        order.sort_by(|&left, &right| {
-            score_values[start + right]
-                .total_cmp(&score_values[start + left])
-                .then(left.cmp(&right))
-        });
-        for column in order.into_iter().take(k) {
+        if k < slate {
+            order.select_nth_unstable_by(k - 1, higher);
+            order.truncate(k);
+        }
+        order.sort_unstable_by(higher);
+        for column in order {
             out_ids.push(id_values[start + column]);
             out_scores.push(score_values[start + column]);
         }

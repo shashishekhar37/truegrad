@@ -12,22 +12,54 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+const INITIAL: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
 pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
-    let mut state = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (message.len() as u64).saturating_mul(8);
-    let mut data = Vec::with_capacity(message.len() + 72);
-    data.extend_from_slice(message);
-    data.push(0x80);
-    while data.len() % 64 != 56 {
-        data.push(0);
+    digest_with(message, compress)
+}
+
+/// Pads `message` and runs `compress` over every 64-byte block without
+/// copying the message: only the last one or two blocks are built here.
+fn digest_with(message: &[u8], compress: fn(&mut [u32; 8], &[u8])) -> [u8; 32] {
+    let mut state = INITIAL;
+    let whole = message.len() - message.len() % 64;
+    compress(&mut state, &message[..whole]);
+    let rest = &message[whole..];
+    let mut tail = [0u8; 128];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let tail_len = if rest.len() < 56 { 64 } else { 128 };
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &tail[..tail_len]);
+    let mut out = [0u8; 32];
+    for (index, word) in state.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in data.chunks_exact(64) {
+    out
+}
+
+/// Compresses whole 64-byte blocks, with the CPU's SHA-256 instructions when
+/// it has them.
+fn compress(state: &mut [u32; 8], blocks: &[u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            // SAFETY: the `sha2` feature was detected on this CPU just above.
+            unsafe { arm::compress(state, blocks) };
+            return;
+        }
+    }
+    compress_portable(state, blocks);
+}
+
+fn compress_portable(state: &mut [u32; 8], blocks: &[u8]) {
+    debug_assert_eq!(blocks.len() % 64, 0);
+    for chunk in blocks.chunks_exact(64) {
         let mut words = [0u32; 64];
-        for (index, block) in chunk.chunks_exact(4).take(16).enumerate() {
+        for (index, block) in chunk.chunks_exact(4).enumerate() {
             words[index] = u32::from_be_bytes(block.try_into().expect("4 bytes"));
         }
         for index in 16..64 {
@@ -42,14 +74,7 @@ pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
                 .wrapping_add(words[index - 7])
                 .wrapping_add(s1);
         }
-        let mut a: u32 = state[0];
-        let mut b: u32 = state[1];
-        let mut c: u32 = state[2];
-        let mut d: u32 = state[3];
-        let mut e: u32 = state[4];
-        let mut f: u32 = state[5];
-        let mut g: u32 = state[6];
-        let mut h: u32 = state[7];
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for index in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let choose = (e & f) ^ (!e & g);
@@ -70,20 +95,57 @@ pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
     }
-    let mut out = [0u8; 32];
-    for (index, word) in state.iter().enumerate() {
-        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::K;
+    use std::arch::aarch64::*;
+
+    /// SHA-256 with the Armv8 cryptography extension.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support the `sha2` feature.
+    #[target_feature(enable = "sha2")]
+    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
+        debug_assert_eq!(blocks.len() % 64, 0);
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut efgh = vld1q_u32(state.as_ptr().add(4));
+        for block in blocks.chunks_exact(64) {
+            let saved_abcd = abcd;
+            let saved_efgh = efgh;
+            let ptr = block.as_ptr();
+            let mut msg = [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+            ];
+            for group in 0..16 {
+                let words = msg[group % 4];
+                let tmp = vaddq_u32(words, vld1q_u32(K.as_ptr().add(group * 4)));
+                let previous = abcd;
+                abcd = vsha256hq_u32(previous, efgh, tmp);
+                efgh = vsha256h2q_u32(efgh, previous, tmp);
+                if group < 12 {
+                    msg[group % 4] = vsha256su1q_u32(
+                        vsha256su0q_u32(words, msg[(group + 1) % 4]),
+                        msg[(group + 2) % 4],
+                        msg[(group + 3) % 4],
+                    );
+                }
+            }
+            abcd = vaddq_u32(abcd, saved_abcd);
+            efgh = vaddq_u32(efgh, saved_efgh);
+        }
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
     }
-    out
 }
 
 pub(crate) fn hex(digest: &[u8; 32]) -> String {
@@ -98,7 +160,7 @@ pub(crate) fn hex(digest: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex, sha256};
+    use super::{compress_portable, digest_with, hex, sha256};
 
     #[test]
     fn fips_vectors() {
@@ -110,5 +172,28 @@ mod tests {
             hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn long_message_vector() {
+        // FIPS 180-4, two-block message.
+        assert_eq!(
+            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex(&sha256(&vec![b'a'; 1_000_000])),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn every_padding_length_matches_the_portable_path() {
+        let data: Vec<u8> = (0..300u32).map(|value| (value * 31 % 251) as u8).collect();
+        for len in 0..data.len() {
+            let fast = sha256(&data[..len]);
+            let portable = digest_with(&data[..len], compress_portable);
+            assert_eq!(fast, portable, "length {len}");
+        }
     }
 }
