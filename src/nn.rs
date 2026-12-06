@@ -210,25 +210,6 @@ fn raw_grad(param: &Tensor) -> Result<Vec<f32>, Error> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::AdamW;
-    use crate::Tensor;
-
-    #[test]
-    fn non_finite_gradient_does_not_change_weights() {
-        let weight = Tensor::from_vec(vec![0.25, -0.5], &[2])
-            .unwrap()
-            .requires_grad();
-        weight.history().unwrap().acc(&[f32::NAN, 0.1]);
-        let before = weight.to_vec();
-        let mut opt = AdamW::new([weight.clone()], 0.1);
-        let err = opt.step().unwrap_err();
-        assert!(err.to_string().contains("non-finite"), "{err}");
-        assert_eq!(weight.to_vec(), before);
-    }
-}
-
 /// `base^exp` by binary exponentiation, the algorithm of compiler-rt's
 /// `__powisf2`, written out so the result cannot depend on the target.
 fn powi(mut base: f32, exp: i32) -> f32 {
@@ -249,5 +230,24 @@ fn powi(mut base: f32, exp: i32) -> f32 {
         1.0 / result
     } else {
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdamW;
+    use crate::Tensor;
+
+    #[test]
+    fn non_finite_gradient_does_not_change_weights() {
+        let weight = Tensor::from_vec(vec![0.25, -0.5], &[2])
+            .unwrap()
+            .requires_grad();
+        weight.history().unwrap().acc(&[f32::NAN, 0.1]);
+        let before = weight.to_vec();
+        let mut opt = AdamW::new([weight.clone()], 0.1);
+        let err = opt.step().unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err}");
+        assert_eq!(weight.to_vec(), before);
     }
 }
