@@ -2,9 +2,8 @@
 //!
 //! `cargo run --release --example bench`
 //!
-//! Candle and tch-rs are not linked here. A number for those libraries is only
-//! meaningful when the same machine runs them, so this example does not print
-//! a borrowed result.
+//! The cross-library numbers live in `compare/run.sh`. This example times
+//! truegrad alone, with no Candle or libtorch linked into the process.
 
 use std::time::Instant;
 

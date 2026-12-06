@@ -123,6 +123,18 @@ pub struct Ranking {
     pub scores: Tensor,
 }
 
+/// Why one title scored the way it did.
+///
+/// `contributions` is `[batch, user_dim]`. Entry `(row, feature)` is the
+/// change in that row's score when the feature is put back to its stored
+/// mean. A positive value means the real feature raised the score. The tower
+/// is not linear, so the entries do not add up to the score.
+#[derive(Clone, Debug)]
+pub struct Explanation {
+    pub contributions: Tensor,
+    pub score: Tensor,
+}
+
 /// Result of comparing an in-memory eval score with the loaded checkpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServingReport {
@@ -524,6 +536,68 @@ impl Ranker {
             )));
         }
         scores.cross_entropy(&batch.played_index)
+    }
+
+    /// Feature contributions for one title per row.
+    ///
+    /// `item_ids` is `[batch]`. Dropout is off for this call. The caller's
+    /// train or eval mode is left as it was.
+    pub fn explain(&self, users: &Tensor, item_ids: &Tensor) -> Result<Explanation, Error> {
+        self.explain_with(users, item_ids, None, None)
+    }
+
+    /// The contribution tensor from [`Ranker::explain`].
+    pub fn feature_contributions(
+        &self,
+        users: &Tensor,
+        item_ids: &Tensor,
+    ) -> Result<Tensor, Error> {
+        Ok(self.explain(users, item_ids)?.contributions)
+    }
+
+    pub fn explain_with(
+        &self,
+        users: &Tensor,
+        item_ids: &Tensor,
+        user_ids: Option<&Tensor>,
+        context_ids: Option<&Tensor>,
+    ) -> Result<Explanation, Error> {
+        let eval_model = self.clone();
+        eval_model.eval();
+        let batch = check_users(users, self.config.user_dim)?;
+        if item_ids.shape() != [batch] {
+            return Err(Error::new(format!(
+                "explain item ids must have shape [{batch}], found {:?}",
+                item_ids.shape()
+            )));
+        }
+        let score = eval_model.score_pair(users, item_ids, user_ids, context_ids)?;
+        let full = score.to_vec();
+        let width = self.config.user_dim;
+        let mean = self.feature_mean.to_vec();
+        let base = users.to_vec();
+        let mut contributions = vec![0.0; batch * width];
+        for feature in 0..width {
+            let mut ablated = base.clone();
+            for row in 0..batch {
+                ablated[row * width + feature] = mean[feature];
+            }
+            let ablated_users = Tensor::from_vec(ablated, users.shape())?;
+            let ablated_score =
+                eval_model.score_pair(&ablated_users, item_ids, user_ids, context_ids)?;
+            for (row, (full_score, without)) in full.iter().zip(ablated_score.to_vec()).enumerate()
+            {
+                let delta = full_score - without;
+                if !delta.is_finite() {
+                    return Err(Error::new("feature contribution is not finite"));
+                }
+                contributions[row * width + feature] = delta;
+            }
+        }
+        Ok(Explanation {
+            contributions: Tensor::from_vec(contributions, &[batch, width])?,
+            score,
+        })
     }
 
     /// Mean BPR loss for one positive title and one negative title per row.
@@ -1587,5 +1661,26 @@ mod tests {
             println!("Difference = {:.6}", (ours - theirs).abs());
         }
         assert!(max_diff <= 1e-6, "max diff {max_diff}, got {got:?}");
+    }
+
+    #[test]
+    fn linear_feature_contributions_match_the_weight() {
+        let ranker = Ranker::builder(2, 1, 1)
+            .hidden_layers(&[])
+            .seed(1)
+            .build()
+            .unwrap();
+        let params = ranker.parameters();
+        params[0].replace_values(vec![1.0, 3.0]);
+        params[1].replace_values(vec![0.0]);
+        params[2].replace_values(vec![2.0]);
+        let users = Tensor::from_vec(vec![4.0, 5.0], &[1, 2]).unwrap();
+        let items = Tensor::from_vec(vec![0.0], &[1]).unwrap();
+        let explained = ranker.explain(&users, &items).unwrap();
+        let score = explained.score.item().unwrap();
+        assert!((score - 38.0).abs() < 1e-5, "{score}");
+        let parts = explained.contributions.to_vec();
+        assert!((parts[0] - 8.0).abs() < 1e-4, "{parts:?}");
+        assert!((parts[1] - 30.0).abs() < 1e-4, "{parts:?}");
     }
 }
